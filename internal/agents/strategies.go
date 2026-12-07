@@ -26,6 +26,7 @@ type MeanReversionStrategy struct {
 	idx           int
 	count         int
 	lastQuoteTick uint64
+	lastFadeTick  uint64
 	quoteInterval uint64
 }
 
@@ -63,15 +64,33 @@ func roundTick(paise int64) int64 {
 	return (paise / 5) * 5
 }
 
+func (s *MeanReversionStrategy) pickVenue(brokerID uint32, tickNum uint64, numVenues uint8) uint8 {
+	if numVenues <= 1 {
+		return 1
+	}
+	// Honor PreferredVnu ~70% of the time so venues develop natural depth imbalances for SOR routing
+	if s.params.PreferredVnu >= 1 && s.params.PreferredVnu <= numVenues && s.rng.Float64() < 0.70 {
+		return s.params.PreferredVnu
+	}
+	return ((uint8(brokerID) + uint8(tickNum)) % numVenues) + 1
+}
+
 func (s *MeanReversionStrategy) OnTick(b *Broker, snap MarketSnapshot) []OrderIntent {
+	if snap.NumVenues == 0 {
+		return nil
+	}
+
 	mid := snap.MidPrice
 	if snap.BestBid > 0 && snap.BestAsk > 0 {
 		mid = (snap.BestBid + snap.BestAsk) / 2
 	} else if s.count > 0 {
-		// Never use a one-sided BestAsk as MidPrice; anchor to rolling SMA
+		// Never use a one-sided BestAsk/BestBid as MidPrice; anchor to rolling SMA
 		mid = s.sum / int64(s.count)
 	} else {
 		mid = snap.ReferencePrice
+	}
+	if mid <= 0 {
+		return nil
 	}
 
 	sma := s.recordPrice(mid)
@@ -81,24 +100,29 @@ func (s *MeanReversionStrategy) OnTick(b *Broker, snap MarketSnapshot) []OrderIn
 	}
 
 	// 1. Aggressive Mean-Reversion Fade via AegisSOR when price dislocates from SMA
-	if s.count >= 10 {
+	fadeReady := s.lastFadeTick == 0 || snap.TickNum-s.lastFadeTick >= 3
+	if s.count >= 10 && fadeReady {
 		if mid <= sma-devOffset && snap.BestAsk > 0 {
+			s.lastFadeTick = snap.TickNum
+			slipBuffer := max(int64(10), (snap.BestAsk*15)/10_000)
 			return []OrderIntent{{
 				BrokerID:   b.ID,
 				VenueID:    0, // Multi-venue SOR sweep
 				Side:       protocol.SideBid,
 				OrderType:  protocol.OrderIOC,
-				LimitPrice: snap.BestAsk + 10,
+				LimitPrice: roundTick(snap.BestAsk + slipBuffer),
 				Qty:        s.params.OrderQty,
 			}}
 		}
 		if mid >= sma+devOffset && snap.BestBid > 0 {
+			s.lastFadeTick = snap.TickNum
+			slipBuffer := max(int64(10), (snap.BestBid*15)/10_000)
 			return []OrderIntent{{
 				BrokerID:   b.ID,
 				VenueID:    0, // Multi-venue SOR sweep
 				Side:       protocol.SideAsk,
 				OrderType:  protocol.OrderIOC,
-				LimitPrice: roundTick(snap.BestBid - 10),
+				LimitPrice: roundTick(snap.BestBid - slipBuffer),
 				Qty:        s.params.OrderQty,
 			}}
 		}
@@ -107,10 +131,16 @@ func (s *MeanReversionStrategy) OnTick(b *Broker, snap MarketSnapshot) []OrderIn
 	// 2. Continuous Passive Two-Sided Liquidity Provision across venues
 	if snap.TickNum <= 3 || snap.TickNum-s.lastQuoteTick >= s.quoteInterval {
 		s.lastQuoteTick = snap.TickNum
-		venue := ((uint8(b.ID) + uint8(snap.TickNum)) % snap.NumVenues) + 1
+		venue := s.pickVenue(b.ID, snap.TickNum, snap.NumVenues)
 
-		// Add slight heterogeneous valuation skew (-8 bps to +8 bps) around SMA
+		// Heterogeneous valuation skew (-8 bps to +8 bps) + mild inventory skew to flatten risk
 		skewBps := (s.rng.Float64() - 0.5) * 16.0
+		if s.params.OrderQty > 0 {
+			invLots := float64(b.GetInventory()) / float64(s.params.OrderQty)
+			invSkew := max(-15.0, min(15.0, invLots*0.5))
+			skewBps -= invSkew
+		}
+
 		halfSpreadBps := 4.0 + s.rng.Float64()*10.0
 
 		fairPx := float64(sma) * (1.0 + skewBps/10_000.0)
@@ -191,8 +221,14 @@ func NewMomentumStrategy(p MomentumParams) *MomentumStrategy {
 func (s *MomentumStrategy) Name() string { return "momentum" }
 
 func (s *MomentumStrategy) OnTick(b *Broker, snap MarketSnapshot) []OrderIntent {
-	mid := snap.MidPrice
-	if mid <= 0 {
+	var mid int64
+	if snap.BestBid > 0 && snap.BestAsk > 0 {
+		mid = (snap.BestBid + snap.BestAsk) / 2
+	} else if s.initialized {
+		mid = int64(s.emaFast)
+	} else if snap.MidPrice > 0 {
+		mid = snap.MidPrice
+	} else {
 		mid = snap.ReferencePrice
 	}
 	if mid <= 0 {
@@ -212,7 +248,7 @@ func (s *MomentumStrategy) OnTick(b *Broker, snap MarketSnapshot) []OrderIntent 
 	s.emaSlow = s.alphaSlow*px + (1.0-s.alphaSlow)*s.emaSlow
 	s.ticksSeen++
 
-	if snap.TickNum <= 3 || snap.TickNum-s.lastFireTick < s.params.CooldownTick {
+	if snap.TickNum <= 3 || (s.lastFireTick > 0 && snap.TickNum-s.lastFireTick < s.params.CooldownTick) {
 		return nil
 	}
 
@@ -222,7 +258,7 @@ func (s *MomentumStrategy) OnTick(b *Broker, snap MarketSnapshot) []OrderIntent 
 	if s.ticksSeen >= 8 {
 		if divergenceBps >= s.params.BreakoutBps && snap.BestAsk > 0 {
 			s.lastFireTick = snap.TickNum
-			limitPx := roundTick(snap.BestAsk + (snap.BestAsk*20)/10_000)
+			limitPx := roundTick(snap.BestAsk + max(int64(5), (snap.BestAsk*20)/10_000))
 			return []OrderIntent{{
 				BrokerID:   b.ID,
 				VenueID:    0,
@@ -235,7 +271,7 @@ func (s *MomentumStrategy) OnTick(b *Broker, snap MarketSnapshot) []OrderIntent 
 
 		if divergenceBps <= -s.params.BreakoutBps && snap.BestBid > 0 {
 			s.lastFireTick = snap.TickNum
-			limitPx := roundTick(snap.BestBid - (snap.BestBid*20)/10_000)
+			limitPx := roundTick(snap.BestBid - max(int64(5), (snap.BestBid*20)/10_000))
 			return []OrderIntent{{
 				BrokerID:   b.ID,
 				VenueID:    0,
@@ -249,23 +285,26 @@ func (s *MomentumStrategy) OnTick(b *Broker, snap MarketSnapshot) []OrderIntent 
 
 	// 2. Exogenous institutional liquidity demand (~2% chance per tick per broker)
 	if s.rng.Float64() < 0.02 {
-		s.lastFireTick = snap.TickNum
-		if s.rng.IntN(2) == 0 && snap.BestAsk > 0 {
-			return []OrderIntent{{
-				BrokerID:   b.ID,
-				VenueID:    0,
-				Side:       protocol.SideBid,
-				OrderType:  protocol.OrderIOC,
-				LimitPrice: roundTick(snap.BestAsk + (snap.BestAsk*15)/10_000),
-				Qty:        s.params.OrderQty,
-			}}
+		if s.rng.IntN(2) == 0 {
+			if snap.BestAsk > 0 {
+				s.lastFireTick = snap.TickNum
+				return []OrderIntent{{
+					BrokerID:   b.ID,
+					VenueID:    0,
+					Side:       protocol.SideBid,
+					OrderType:  protocol.OrderIOC,
+					LimitPrice: roundTick(snap.BestAsk + max(int64(5), (snap.BestAsk*15)/10_000)),
+					Qty:        s.params.OrderQty,
+				}}
+			}
 		} else if snap.BestBid > 0 {
+			s.lastFireTick = snap.TickNum
 			return []OrderIntent{{
 				BrokerID:   b.ID,
 				VenueID:    0,
 				Side:       protocol.SideAsk,
 				OrderType:  protocol.OrderIOC,
-				LimitPrice: roundTick(snap.BestBid - (snap.BestBid*15)/10_000),
+				LimitPrice: roundTick(snap.BestBid - max(int64(5), (snap.BestBid*15)/10_000)),
 				Qty:        s.params.OrderQty,
 			}}
 		}

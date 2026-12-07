@@ -7,9 +7,13 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
+	"math"
 	"net"
 	"net/http"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -17,6 +21,7 @@ import (
 	"github.com/Rachit23110261/aegis-sor.git/internal/agents"
 	"github.com/Rachit23110261/aegis-sor.git/internal/orderbook"
 	"github.com/Rachit23110261/aegis-sor.git/internal/router"
+	"github.com/Rachit23110261/aegis-sor.git/internal/store"
 )
 
 const wsGUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11" // RFC 6455 WebSocket GUID
@@ -57,56 +62,101 @@ type TickTelemetry struct {
 	Cohorts     []CohortMetrics               `json:"cohorts"`
 }
 
-// SimConfig holds user-defined parameters sent from the frontend to launch a simulation run.
 type SimConfig struct {
-	P0Rupees     float64             `json:"p0Rupees"`
-	Cohorts      []agents.CohortSpec `json:"cohorts"`
-	TotalTicks   uint64              `json:"totalTicks"`
-	TickInterval int                 `json:"tickIntervalMs"`
-	Seed         uint64              `json:"seed"`
+	P0Rupees             float64                                   `json:"p0Rupees"`
+	Cohorts              []agents.CohortSpec                       `json:"cohorts"`
+	TotalTicks           uint64                                    `json:"totalTicks"`
+	TickInterval         int                                       `json:"tickIntervalMs"`
+	Seed                 uint64                                    `json:"seed"`
+	CompiledCustomAlphas map[string]*agents.CompiledCustomStrategy `json:"-"`
+}
+
+// buildWSFrame encodes a single unmasked server-to-client RFC 6455 frame.
+func buildWSFrame(opcode byte, payload []byte) []byte {
+	n := len(payload)
+	var frame []byte
+	if n <= 125 {
+		frame = make([]byte, 2+n)
+		frame[0] = 0x80 | (opcode & 0x0F)
+		frame[1] = byte(n)
+		copy(frame[2:], payload)
+	} else if n <= 65535 {
+		frame = make([]byte, 4+n)
+		frame[0] = 0x80 | (opcode & 0x0F)
+		frame[1] = 126
+		binary.BigEndian.PutUint16(frame[2:4], uint16(n))
+		copy(frame[4:], payload)
+	} else {
+		frame = make([]byte, 10+n)
+		frame[0] = 0x80 | (opcode & 0x0F)
+		frame[1] = 127
+		binary.BigEndian.PutUint64(frame[2:10], uint64(n))
+		copy(frame[10:], payload)
+	}
+	return frame
 }
 
 type wsClient struct {
-	conn net.Conn
-	mu   sync.Mutex
+	conn   net.Conn
+	sendCh chan []byte
+	done   chan struct{}
+	once   sync.Once
+	mu     sync.Mutex
 }
 
-func (c *wsClient) writeText(payload []byte) error {
+func newWSClient(conn net.Conn) *wsClient {
+	return &wsClient{
+		conn:   conn,
+		sendCh: make(chan []byte, 2),
+		done:   make(chan struct{}),
+	}
+}
+
+func (c *wsClient) close() {
+	c.once.Do(func() {
+		close(c.done)
+		_ = c.conn.Close()
+	})
+}
+
+func (c *wsClient) writeRaw(frame []byte) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-
 	_ = c.conn.SetWriteDeadline(time.Now().Add(250 * time.Millisecond))
-	n := len(payload)
-
-	var header []byte
-	if n <= 125 {
-		header = []byte{0x81, byte(n)}
-	} else if n <= 65535 {
-		header = make([]byte, 4)
-		header[0] = 0x81
-		header[1] = 126
-		binary.BigEndian.PutUint16(header[2:4], uint16(n))
-	} else {
-		header = make([]byte, 10)
-		header[0] = 0x81
-		header[1] = 127
-		binary.BigEndian.PutUint64(header[2:10], uint64(n))
-	}
-
-	if _, err := c.conn.Write(header); err != nil {
-		return err
-	}
-	_, err := c.conn.Write(payload)
+	_, err := c.conn.Write(frame)
 	return err
 }
 
-// Hub manages WebSocket clients, caches the latest telemetry frame,
-// and coordinates simulation lifecycle & HTTP controls.
+// enqueue pushes a pre-encoded WebSocket frame without blocking the simulation loop.
+// If the client lags, the oldest buffered frame is evicted in favor of the latest frame.
+func (c *wsClient) enqueue(frame []byte) {
+	select {
+	case <-c.done:
+		return
+	default:
+	}
+
+	select {
+	case c.sendCh <- frame:
+	default:
+		select {
+		case <-c.sendCh:
+		default:
+		}
+		select {
+		case c.sendCh <- frame:
+		default:
+		}
+	}
+}
+
 type Hub struct {
-	book    *orderbook.ConsolidatedBook
-	risk    *router.RiskEngine
-	paused  atomic.Bool
-	running atomic.Bool
+	book          *orderbook.ConsolidatedBook
+	risk          *router.RiskEngine
+	store         *store.PostgresStore
+	devAuthBypass bool
+	paused        atomic.Bool
+	running       atomic.Bool
 
 	mu      sync.RWMutex
 	clients map[*wsClient]struct{}
@@ -114,7 +164,13 @@ type Hub struct {
 
 	runMu     sync.Mutex
 	cancelRun context.CancelFunc
+	runDone   chan struct{}
 	onStart   func(ctx context.Context, cfg SimConfig)
+}
+
+func (h *Hub) SetStore(pgStore *store.PostgresStore, devAuthBypass bool) {
+	h.store = pgStore
+	h.devAuthBypass = devAuthBypass
 }
 
 func NewHub(book *orderbook.ConsolidatedBook, risk *router.RiskEngine) *Hub {
@@ -123,6 +179,96 @@ func NewHub(book *orderbook.ConsolidatedBook, risk *router.RiskEngine) *Hub {
 		risk:    risk,
 		clients: make(map[*wsClient]struct{}),
 	}
+}
+
+func (h *Hub) resolveCallerUserID(r *http.Request) string {
+	if h.store == nil {
+		return ""
+	}
+	if cookie, err := r.Cookie("aegis_session"); err == nil && cookie.Value != "" {
+		if u, err := h.store.GetUserBySessionToken(r.Context(), cookie.Value); err == nil && u != nil {
+			return u.ID
+		}
+	}
+	if h.devAuthBypass {
+		if u, err := h.store.EnsureDevUser(r.Context()); err == nil && u != nil {
+			return u.ID
+		}
+	}
+	return ""
+}
+
+func (h *Hub) resolveCustomCohorts(
+	ctx context.Context,
+	callerUserID string,
+	cohorts []agents.CohortSpec,
+) (map[string]*agents.CompiledCustomStrategy, error) {
+	compiledMap := make(map[string]*agents.CompiledCustomStrategy)
+
+	for i := range cohorts {
+		verID := strings.TrimSpace(cohorts[i].CustomVersionID)
+		if verID == "" {
+			continue
+		}
+		if h.store == nil {
+			return nil, fmt.Errorf("custom strategies require PostgreSQL persistence")
+		}
+		if callerUserID == "" {
+			return nil, fmt.Errorf("authentication required to execute custom or black-box strategies")
+		}
+
+		compiled, exists := compiledMap[verID]
+		if !exists {
+			ver, strat, err := h.store.ResolveExecutableVersion(ctx, callerUserID, verID, cohorts[i].Visibility)
+			if err != nil {
+				return nil, err
+			}
+
+			bounds := make([]agents.DSLParamBound, len(ver.ParamSchema))
+			for j, p := range ver.ParamSchema {
+				bounds[j] = agents.DSLParamBound{
+					Key:        p.Key,
+					Label:      p.Label,
+					Unit:       p.Unit,
+					Kind:       p.Kind,
+					Step:       p.Step,
+					DefaultMin: p.DefaultMin,
+					DefaultMax: p.DefaultMax,
+					AbsMin:     p.AbsMin,
+					AbsMax:     p.AbsMax,
+				}
+			}
+
+			displayName := strat.Name
+			if cohorts[i].Visibility == "blackbox" && strat.OwnerID != callerUserID {
+				displayName = "Black-Box Opponent"
+			}
+
+			compiled, err = agents.CompileCustomStrategy(agents.CustomStrategyDefinition{
+				VersionID:           ver.ID,
+				StrategyID:          strat.ID,
+				StrategyName:        displayName,
+				VersionNum:          ver.VersionNum,
+				DSLSource:           ver.DSLSource,
+				ParamSchema:         bounds,
+				IsLiquidityProvider: ver.IsLiquidityProvider,
+			})
+			if err != nil {
+				return nil, fmt.Errorf("compile strategy %q: %w", strat.Name, err)
+			}
+			compiledMap[verID] = compiled
+		}
+
+		// Black-box isolation: prevent callers from overriding opponent parameters
+		if cohorts[i].Visibility == "blackbox" {
+			cohorts[i].Params = nil
+			if strings.TrimSpace(cohorts[i].Name) == "" {
+				cohorts[i].Name = compiled.Definition.StrategyName
+			}
+		}
+	}
+
+	return compiledMap, nil
 }
 
 func (h *Hub) SetStartHandler(fn func(ctx context.Context, cfg SimConfig)) {
@@ -149,6 +295,17 @@ func (h *Hub) ClientCount() int {
 	return len(h.clients)
 }
 
+func (h *Hub) broadcastJSON(data []byte) {
+	frame := buildWSFrame(0x1, data)
+
+	h.mu.Lock()
+	h.latest = data
+	for c := range h.clients {
+		c.enqueue(frame)
+	}
+	h.mu.Unlock()
+}
+
 // Publish serializes a TickTelemetry snapshot and broadcasts it to all WebSocket subscribers.
 func (h *Hub) Publish(frame TickTelemetry) {
 	frame.Running = h.running.Load()
@@ -159,33 +316,21 @@ func (h *Hub) Publish(frame TickTelemetry) {
 	if err != nil {
 		return
 	}
-
-	h.mu.Lock()
-	h.latest = data
-	snapshot := make([]*wsClient, 0, len(h.clients))
-	for c := range h.clients {
-		snapshot = append(snapshot, c)
-	}
-	h.mu.Unlock()
-
-	for _, c := range snapshot {
-		if err := c.writeText(data); err != nil {
-			h.removeClient(c)
-		}
-	}
+	h.broadcastJSON(data)
 }
 
 func (h *Hub) removeClient(c *wsClient) {
 	h.mu.Lock()
-	if _, ok := h.clients[c]; ok {
-		delete(h.clients, c)
-		_ = c.conn.Close()
-	}
+	delete(h.clients, c)
 	h.mu.Unlock()
+	c.close()
 }
 
+// RouteRegistrar allows main.go to attach additional HTTP endpoints using the Hub's CORS middleware.
+type RouteRegistrar func(mux *http.ServeMux, wrap func(http.HandlerFunc) http.HandlerFunc)
+
 // StartServer starts the HTTP + WebSocket server on addr (e.g., ":8080") in a background goroutine.
-func (h *Hub) StartServer(addr string, stopCh <-chan struct{}) *http.Server {
+func (h *Hub) StartServer(addr string, stopCh <-chan struct{}, registerExtra RouteRegistrar) *http.Server {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/ws", h.handleWS)
 	mux.HandleFunc("/api/state", h.withCORS(h.handleGetState))
@@ -195,11 +340,10 @@ func (h *Hub) StartServer(addr string, stopCh <-chan struct{}) *http.Server {
 	mux.HandleFunc("/api/control/resume", h.withCORS(h.handleResume))
 	mux.HandleFunc("/api/control/kill-switch", h.withCORS(h.handleKillSwitch))
 	mux.HandleFunc("/api/control/venue", h.withCORS(h.handleVenueToggle))
-	mux.HandleFunc("/api/strategies", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Access-Control-Allow-Origin", "*")
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(agents.ListRegisteredStrategies())
-	})
+
+	if registerExtra != nil {
+		registerExtra(mux, h.withCORS)
+	}
 
 	srv := &http.Server{
 		Addr:    addr,
@@ -208,6 +352,12 @@ func (h *Hub) StartServer(addr string, stopCh <-chan struct{}) *http.Server {
 
 	go func() {
 		<-stopCh
+		h.runMu.Lock()
+		if h.cancelRun != nil {
+			h.cancelRun()
+			h.cancelRun = nil
+		}
+		h.runMu.Unlock()
 		_ = srv.Close()
 	}()
 
@@ -220,9 +370,15 @@ func (h *Hub) StartServer(addr string, stopCh <-chan struct{}) *http.Server {
 
 func (h *Hub) withCORS(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Access-Control-Allow-Origin", "*")
-		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-		w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
+		origin := r.Header.Get("Origin")
+		if origin == "http://localhost:5173" || origin == "http://localhost:3000" {
+			w.Header().Set("Access-Control-Allow-Origin", origin)
+			w.Header().Set("Access-Control-Allow-Credentials", "true")
+		} else {
+			w.Header().Set("Access-Control-Allow-Origin", "*")
+		}
+		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PATCH, DELETE, OPTIONS")
+		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization")
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)
 			return
@@ -234,10 +390,13 @@ func (h *Hub) withCORS(next http.HandlerFunc) http.HandlerFunc {
 // broadcastLatest patches the latest cached JSON frame with live control states
 // (running, paused, killSwitch, venue active flags) and broadcasts it immediately.
 func (h *Hub) broadcastLatest() {
-	h.mu.Lock()
+	h.mu.RLock()
+	prev := h.latest
+	h.mu.RUnlock()
+
 	var frame TickTelemetry
-	if len(h.latest) > 0 {
-		_ = json.Unmarshal(h.latest, &frame)
+	if len(prev) > 0 {
+		_ = json.Unmarshal(prev, &frame)
 	}
 	frame.TimestampMs = time.Now().UnixMilli()
 	frame.Running = h.running.Load()
@@ -258,22 +417,9 @@ func (h *Hub) broadcastLatest() {
 
 	data, err := json.Marshal(frame)
 	if err != nil {
-		h.mu.Unlock()
 		return
 	}
-	h.latest = data
-
-	snapshot := make([]*wsClient, 0, len(h.clients))
-	for c := range h.clients {
-		snapshot = append(snapshot, c)
-	}
-	h.mu.Unlock()
-
-	for _, c := range snapshot {
-		if err := c.writeText(data); err != nil {
-			h.removeClient(c)
-		}
-	}
+	h.broadcastJSON(data)
 }
 
 func (h *Hub) handleStop(w http.ResponseWriter, r *http.Request) {
@@ -283,11 +429,20 @@ func (h *Hub) handleStop(w http.ResponseWriter, r *http.Request) {
 	}
 
 	h.runMu.Lock()
-	if h.cancelRun != nil {
-		h.cancelRun()
-		h.cancelRun = nil
-	}
+	cancel := h.cancelRun
+	done := h.runDone
+	h.cancelRun = nil
 	h.runMu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	if done != nil {
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+		}
+	}
 
 	h.running.Store(false)
 	h.paused.Store(false)
@@ -389,31 +544,58 @@ func (h *Hub) handleStart(w http.ResponseWriter, r *http.Request) {
 		TickInterval: 2,
 		Seed:         42,
 	}
-	if err := json.NewDecoder(r.Body).Decode(&cfg); err != nil {
+	if err := json.NewDecoder(r.Body).Decode(&cfg); err != nil && !errors.Is(err, io.EOF) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	if cfg.P0Rupees <= 0 {
+	if math.IsNaN(cfg.P0Rupees) || math.IsInf(cfg.P0Rupees, 0) || cfg.P0Rupees <= 0 {
 		cfg.P0Rupees = 2500.0
 	}
 	if cfg.TickInterval < 0 {
 		cfg.TickInterval = 2
 	}
+	callerUserID := h.resolveCallerUserID(r)
+	compiledCustom, err := h.resolveCustomCohorts(r.Context(), callerUserID, cfg.Cohorts)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	cfg.CompiledCustomAlphas = compiledCustom
 
 	h.runMu.Lock()
-	if h.cancelRun != nil {
-		h.cancelRun()
+	prevCancel := h.cancelRun
+	prevDone := h.runDone
+	h.cancelRun = nil
+	h.runMu.Unlock()
+
+	if prevCancel != nil {
+		prevCancel()
 	}
+	if prevDone != nil {
+		select {
+		case <-prevDone:
+		case <-time.After(2 * time.Second):
+		}
+	}
+
+	h.runMu.Lock()
 	h.paused.Store(false)
 	h.risk.ResetKillSwitch()
 
 	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
 	h.cancelRun = cancel
+	h.runDone = done
 	fn := h.onStart
 	h.runMu.Unlock()
 
 	if fn != nil {
-		go fn(ctx, cfg)
+		go func() {
+			defer close(done)
+			fn(ctx, cfg)
+		}()
+	} else {
+		close(done)
 	}
 
 	w.Header().Set("Content-Type", "application/json")
@@ -455,28 +637,96 @@ func (h *Hub) handleWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	client := &wsClient{conn: conn}
+	client := newWSClient(conn)
 	h.mu.Lock()
 	h.clients[client] = struct{}{}
 	latest := h.latest
 	h.mu.Unlock()
 
 	if len(latest) > 0 {
-		_ = client.writeText(latest)
+		client.enqueue(buildWSFrame(0x1, latest))
 	}
 
-	// Drain client frames until disconnect
+	// Dedicated writer goroutine drains outbound frames so stalled browsers never block Publish
+	go func() {
+		defer h.removeClient(client)
+		for {
+			select {
+			case <-client.done:
+				return
+			case frame := <-client.sendCh:
+				if err := client.writeRaw(frame); err != nil {
+					return
+				}
+			}
+		}
+	}()
+
+	// RFC 6455 compliant reader loop handling masked control/data frames
 	go func() {
 		defer h.removeClient(client)
 		reader := bufio.NewReader(conn)
 		var hdr [2]byte
 		for {
-			if _, err := reader.Read(hdr[:]); err != nil {
+			if _, err := io.ReadFull(reader, hdr[:]); err != nil {
 				return
 			}
 			opcode := hdr[0] & 0x0F
-			if opcode == 0x8 { // Close frame
+			masked := (hdr[1] & 0x80) != 0
+			payloadLen := uint64(hdr[1] & 0x7F)
+
+			if payloadLen == 126 {
+				var ext [2]byte
+				if _, err := io.ReadFull(reader, ext[:]); err != nil {
+					return
+				}
+				payloadLen = uint64(binary.BigEndian.Uint16(ext[:]))
+			} else if payloadLen == 127 {
+				var ext [8]byte
+				if _, err := io.ReadFull(reader, ext[:]); err != nil {
+					return
+				}
+				payloadLen = binary.BigEndian.Uint64(ext[:])
+			}
+
+			// Guard against oversized inbound frames
+			if payloadLen > 1024*1024 {
 				return
+			}
+
+			var maskKey [4]byte
+			if masked {
+				if _, err := io.ReadFull(reader, maskKey[:]); err != nil {
+					return
+				}
+			}
+
+			if opcode == 0x8 { // Close frame
+				_ = client.writeRaw(buildWSFrame(0x8, nil))
+				return
+			}
+
+			if opcode == 0x9 { // Ping frame -> reply with unmasked Pong
+				var pingPayload []byte
+				if payloadLen > 0 {
+					pingPayload = make([]byte, payloadLen)
+					if _, err := io.ReadFull(reader, pingPayload); err != nil {
+						return
+					}
+					if masked {
+						for i := range pingPayload {
+							pingPayload[i] ^= maskKey[i%4]
+						}
+					}
+				}
+				client.enqueue(buildWSFrame(0xA, pingPayload))
+				continue
+			}
+
+			if payloadLen > 0 {
+				if _, err := io.CopyN(io.Discard, reader, int64(payloadLen)); err != nil {
+					return
+				}
 			}
 		}
 	}()

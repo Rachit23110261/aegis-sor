@@ -1,6 +1,7 @@
 package agents
 
 import (
+	"math"
 	"sync"
 
 	"github.com/Rachit23110261/aegis-sor.git/internal/protocol"
@@ -52,13 +53,13 @@ type Broker struct {
 	InitialCash         int64
 	InitialShares       int64
 	CashPaise           int64 // Total settled cash (includes ShortEscrowPaise)
-	ReservedBuyCash     int64 // Cash locked for open long buy orders
-	ReservedCoverCash   int64 // Escrow locked for open buy-to-cover orders
+	ReservedBuyCash     int64 // Free cash locked for open long buys & short-cover loss top-ups
+	ReservedCoverCash   int64 // Short escrow locked for open buy-to-cover orders
 	ReservedCoverShares int64 // Shares queued in open buy-to-cover orders
 	ReservedSellLong    int64 // Long shares locked in open sell orders
 	ShortEscrowPaise    int64 // Cash collateral + frozen sale proceeds backing short positions/orders
 	ShortMarginBps      int64 // Margin requirement in bps (10000 = 100% cash collateral)
-	Inventory           int64 // Net position (>0 long, <0 short, starts at 0)
+	Inventory           int64 // Net position (>0 long, <0 short)
 	OrdersSent          uint64
 	FillsCount          uint64
 	Strategy            Strategy
@@ -85,13 +86,34 @@ func (b *Broker) freeCashLocked() int64 {
 	return free
 }
 
+// GetInventory returns the broker's current net share position safely.
+func (b *Broker) GetInventory() int64 {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.Inventory
+}
+
+// GetCashPaise returns the broker's total settled cash safely.
+func (b *Broker) GetCashPaise() int64 {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.CashPaise
+}
+
+// GetFreeCashPaise returns unencumbered free cash available for new orders safely.
+func (b *Broker) GetFreeCashPaise() int64 {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.freeCashLocked()
+}
+
 // CanAffordAndReserve enforces real-world cash solvency for long buys and
-// cash-collateralized margin for short sales.
+// cash-collateralized margin for short sales without trapping underwater shorts.
 func (b *Broker) CanAffordAndReserve(side uint8, price int64, qty uint64) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
-	if qty == 0 || price <= 0 {
+	if qty == 0 || qty > math.MaxInt64 || price <= 0 {
 		return false
 	}
 
@@ -104,17 +126,25 @@ func (b *Broker) CanAffordAndReserve(side uint8, price int64, qty uint64) bool {
 		coverQty := min(q, coverable)
 		longQty := q - coverQty
 
-		coverCost := coverQty * price
-		longCost := longQty * price
+		coverCost, ok1 := safeMul64(coverQty, price)
+		longCost, ok2 := safeMul64(longQty, price)
+		if !ok1 || !ok2 {
+			return false
+		}
 
-		availEscrow := b.ShortEscrowPaise - b.ReservedCoverCash
-		if availEscrow < coverCost || freeCash < longCost {
+		// Use available short escrow first; allow freeCash to top up if covering at a loss
+		availEscrow := max(int64(0), b.ShortEscrowPaise-b.ReservedCoverCash)
+		escrowUsed := min(availEscrow, coverCost)
+		extraCoverCash := coverCost - escrowUsed
+
+		totalFreeCashNeeded, ok3 := safeAdd64(extraCoverCash, longCost)
+		if !ok3 || freeCash < totalFreeCashNeeded {
 			return false
 		}
 
 		b.ReservedCoverShares += coverQty
-		b.ReservedCoverCash += coverCost
-		b.ReservedBuyCash += longCost
+		b.ReservedCoverCash += escrowUsed
+		b.ReservedBuyCash += totalFreeCashNeeded
 		b.OrdersSent++
 		return true
 	}
@@ -124,8 +154,12 @@ func (b *Broker) CanAffordAndReserve(side uint8, price int64, qty uint64) bool {
 	longSellQty := min(q, sellableLong)
 	shortSellQty := q - longSellQty
 
-	marginNeeded := (shortSellQty * price * b.ShortMarginBps) / 10_000
-	if freeCash < marginNeeded {
+	shortNotional, ok := safeMul64(shortSellQty, price)
+	if !ok {
+		return false
+	}
+	marginNeeded, ok := mulDiv64(shortNotional, b.ShortMarginBps, 10_000)
+	if !ok || freeCash < marginNeeded {
 		return false
 	}
 
@@ -140,25 +174,37 @@ func (b *Broker) ReleaseReservation(side uint8, limitPrice int64, qty uint64) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
-	q := int64(qty)
-	if q <= 0 || limitPrice <= 0 {
+	if qty == 0 || qty > math.MaxInt64 || limitPrice <= 0 {
 		return
+	}
+	q := int64(qty)
+
+	if b.OrdersSent > 0 {
+		b.OrdersSent--
 	}
 
 	if side == protocol.SideBid {
 		coverRel := min(q, b.ReservedCoverShares)
 		longRel := q - coverRel
 
+		coverLimitNotional, _ := safeMul64(coverRel, limitPrice)
+		longLimitNotional, _ := safeMul64(longRel, limitPrice)
+
+		escrowRel := min(b.ReservedCoverCash, coverLimitNotional)
+		extraCoverCashRel := coverLimitNotional - escrowRel
+
 		b.ReservedCoverShares -= coverRel
-		b.ReservedCoverCash = max(int64(0), b.ReservedCoverCash-(coverRel*limitPrice))
-		b.ReservedBuyCash = max(int64(0), b.ReservedBuyCash-(longRel*limitPrice))
+		b.ReservedCoverCash = max(int64(0), b.ReservedCoverCash-escrowRel)
+		b.ReservedBuyCash = max(int64(0), b.ReservedBuyCash-extraCoverCashRel-longLimitNotional)
 		return
 	}
 
 	longRel := min(q, b.ReservedSellLong)
 	shortRel := q - longRel
 	b.ReservedSellLong -= longRel
-	marginRel := (shortRel * limitPrice * b.ShortMarginBps) / 10_000
+
+	shortNotional, _ := safeMul64(shortRel, limitPrice)
+	marginRel, _ := mulDiv64(shortNotional, b.ShortMarginBps, 10_000)
 	b.ShortEscrowPaise = max(int64(0), b.ShortEscrowPaise-marginRel)
 }
 
@@ -174,31 +220,41 @@ func (b *Broker) OnExecReport(rep protocol.ExecReport, origLimitPrice int64, rem
 
 	switch rep.Status {
 	case protocol.ExecPartial, protocol.ExecFilled:
-		q := int64(rep.LastQty)
-		if q <= 0 {
+		if rep.LastQty == 0 || rep.LastQty > math.MaxInt64 {
 			return
 		}
+		q := int64(rep.LastQty)
 
 		if rep.Side == protocol.SideBid {
 			coverFilled := min(q, b.ReservedCoverShares)
 			longFilled := q - coverFilled
 
-			if coverFilled > 0 && b.Inventory < 0 {
-				shortBefore := -b.Inventory
-				// Proportional escrow slice backing the covered short shares
-				escrowSlice := (b.ShortEscrowPaise * coverFilled) / shortBefore
-				coverCost := coverFilled * rep.LastPrice
+			if coverFilled > 0 {
+				var escrowSlice int64
+				if b.Inventory < 0 {
+					shortBefore := -b.Inventory
+					escrowSlice, _ = mulDiv64(b.ShortEscrowPaise, coverFilled, shortBefore)
+				}
+				coverCost, _ := safeMul64(coverFilled, rep.LastPrice)
+				coverLimitNotional, _ := safeMul64(coverFilled, limitPx)
+
+				escrowReservedRel := min(b.ReservedCoverCash, coverLimitNotional)
+				extraCoverCashRel := max(int64(0), coverLimitNotional-escrowReservedRel)
 
 				b.ReservedCoverShares -= coverFilled
-				b.ReservedCoverCash = max(int64(0), b.ReservedCoverCash-(coverFilled*limitPx))
+				b.ReservedCoverCash = max(int64(0), b.ReservedCoverCash-escrowReservedRel)
+				b.ReservedBuyCash = max(int64(0), b.ReservedBuyCash-extraCoverCashRel)
 				b.ShortEscrowPaise = max(int64(0), b.ShortEscrowPaise-escrowSlice)
 				b.CashPaise -= coverCost
 				b.Inventory += coverFilled
 			}
 
 			if longFilled > 0 {
-				b.ReservedBuyCash = max(int64(0), b.ReservedBuyCash-(longFilled*limitPx))
-				b.CashPaise -= longFilled * rep.LastPrice
+				longLimitNotional, _ := safeMul64(longFilled, limitPx)
+				longFillNotional, _ := safeMul64(longFilled, rep.LastPrice)
+
+				b.ReservedBuyCash = max(int64(0), b.ReservedBuyCash-longLimitNotional)
+				b.CashPaise -= longFillNotional
 				b.Inventory += longFilled
 			}
 		} else {
@@ -206,14 +262,15 @@ func (b *Broker) OnExecReport(rep protocol.ExecReport, origLimitPrice int64, rem
 			shortSold := q - longSold
 
 			if longSold > 0 {
+				longProceeds, _ := safeMul64(longSold, rep.LastPrice)
 				b.ReservedSellLong -= longSold
-				b.CashPaise += longSold * rep.LastPrice
+				b.CashPaise += longProceeds
 				b.Inventory -= longSold
 			}
 
 			if shortSold > 0 {
 				// Freeze short-sale proceeds in ShortEscrowPaise alongside initial collateral
-				proceeds := shortSold * rep.LastPrice
+				proceeds, _ := safeMul64(shortSold, rep.LastPrice)
 				b.CashPaise += proceeds
 				b.ShortEscrowPaise += proceeds
 				b.Inventory -= shortSold
@@ -222,27 +279,35 @@ func (b *Broker) OnExecReport(rep protocol.ExecReport, origLimitPrice int64, rem
 		b.FillsCount++
 
 	case protocol.ExecCanceled, protocol.ExecRejected:
-		relQty := int64(remQty)
-		if relQty <= 0 {
-			relQty = int64(rep.LastQty)
+		rawRel := remQty
+		if rawRel == 0 {
+			rawRel = rep.LastQty
 		}
-		if relQty <= 0 {
+		if rawRel == 0 || rawRel > math.MaxInt64 {
 			return
 		}
+		relQty := int64(rawRel)
 
 		if rep.Side == protocol.SideBid {
 			coverRel := min(relQty, b.ReservedCoverShares)
 			longRel := relQty - coverRel
 
+			coverLimitNotional, _ := safeMul64(coverRel, limitPx)
+			longLimitNotional, _ := safeMul64(longRel, limitPx)
+
+			escrowRel := min(b.ReservedCoverCash, coverLimitNotional)
+			extraCoverCashRel := max(int64(0), coverLimitNotional-escrowRel)
+
 			b.ReservedCoverShares -= coverRel
-			b.ReservedCoverCash = max(int64(0), b.ReservedCoverCash-(coverRel*limitPx))
-			b.ReservedBuyCash = max(int64(0), b.ReservedBuyCash-(longRel*limitPx))
+			b.ReservedCoverCash = max(int64(0), b.ReservedCoverCash-escrowRel)
+			b.ReservedBuyCash = max(int64(0), b.ReservedBuyCash-extraCoverCashRel-longLimitNotional)
 		} else {
 			longRel := min(relQty, b.ReservedSellLong)
 			shortRel := relQty - longRel
 
 			b.ReservedSellLong -= longRel
-			marginRel := (shortRel * limitPx * b.ShortMarginBps) / 10_000
+			shortNotional, _ := safeMul64(shortRel, limitPx)
+			marginRel, _ := mulDiv64(shortNotional, b.ShortMarginBps, 10_000)
 			b.ShortEscrowPaise = max(int64(0), b.ShortEscrowPaise-marginRel)
 		}
 	}
@@ -280,4 +345,49 @@ func (b *Broker) PnLPaise(markPrice, p0 int64) int64 {
 	initialEquity := b.InitialCash + (b.InitialShares * p0)
 	currentEquity := b.CashPaise + (b.Inventory * markPrice)
 	return currentEquity - initialEquity
+}
+
+func safeAdd64(a, b int64) (int64, bool) {
+	if b > 0 && a > math.MaxInt64-b {
+		return 0, false
+	}
+	if b < 0 && a < math.MinInt64-b {
+		return 0, false
+	}
+	return a + b, true
+}
+
+func safeMul64(a, b int64) (int64, bool) {
+	if a == 0 || b == 0 {
+		return 0, true
+	}
+	if a > 0 && b > 0 && a > math.MaxInt64/b {
+		return 0, false
+	}
+	if a > 0 && b < 0 && b < math.MinInt64/a {
+		return 0, false
+	}
+	if a < 0 && b > 0 && a < math.MinInt64/b {
+		return 0, false
+	}
+	if a < 0 && b < 0 && a < math.MaxInt64/b {
+		return 0, false
+	}
+	return a * b, true
+}
+
+func mulDiv64(a, num, den int64) (int64, bool) {
+	if den <= 0 {
+		return 0, false
+	}
+	if a == 0 || num == 0 {
+		return 0, true
+	}
+	q, r := a/den, a%den
+	p1, ok1 := safeMul64(q, num)
+	p2, ok2 := safeMul64(r, num)
+	if !ok1 || !ok2 {
+		return 0, false
+	}
+	return safeAdd64(p1, p2/den)
 }

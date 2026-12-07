@@ -1,0 +1,22 @@
+services:
+  postgres:
+    image: postgres:17-bookworm
+    container_name: aegis-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: aegis
+      POSTGRES_PASSWORD: aegis_dev_password
+      POSTGRES_DB: aegis_sor
+    ports:
+      - "127.0.0.1:15432:5432"
+    shm_size: 256mb
+    volumes:
+      - aegis_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U aegis -d aegis_sor"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+volumes:
+  aegis_pgdata:

@@ -3,6 +3,7 @@ package protocol
 import (
 	"encoding/binary"
 	"errors"
+	"fmt"
 )
 
 const (
@@ -16,13 +17,16 @@ const (
 	MsgInitSession    uint8 = 2
 	MsgDestroySession uint8 = 3
 
-	// OrderMsg.Side & Tick.Side
-	SideBid uint8 = 0
-	SideAsk uint8 = 1
+	// OrderMsg.Side & Tick.Side (0 = Bid/Buy, 1 = Ask/Sell)
+	SideBid  uint8 = 0
+	SideAsk  uint8 = 1
+	SideBuy  uint8 = SideBid
+	SideSell uint8 = SideAsk
 
-	// OrderMsg.OrderType
-	OrderLimit uint8 = 0
-	OrderIOC   uint8 = 1
+	// OrderMsg.OrderType (0 = Resting Limit, 1 = Immediate-Or-Cancel / Marketable Sweep)
+	OrderLimit  uint8 = 0
+	OrderIOC    uint8 = 1
+	OrderMarket uint8 = OrderIOC
 
 	// Tick.MsgType
 	MsgIncremental uint8 = 0
@@ -42,7 +46,49 @@ const (
 	ExecRejected uint8 = 4
 )
 
-var ErrShortBuffer = errors.New("buffer too short for binary wire message")
+var (
+	ErrShortBuffer      = errors.New("protocol: buffer too short for binary wire message")
+	ErrInvalidWireField = errors.New("protocol: invalid enum field in binary wire message")
+)
+
+func SideString(side uint8) string {
+	switch side {
+	case SideBid:
+		return "BUY"
+	case SideAsk:
+		return "SELL"
+	default:
+		return fmt.Sprintf("UNKNOWN(%d)", side)
+	}
+}
+
+func OrderTypeString(orderType uint8) string {
+	switch orderType {
+	case OrderLimit:
+		return "LIMIT"
+	case OrderIOC:
+		return "IOC/MARKET"
+	default:
+		return fmt.Sprintf("UNKNOWN(%d)", orderType)
+	}
+}
+
+func ExecStatusString(status uint8) string {
+	switch status {
+	case ExecNew:
+		return "NEW"
+	case ExecPartial:
+		return "PARTIAL"
+	case ExecFilled:
+		return "FILLED"
+	case ExecCanceled:
+		return "CANCELED"
+	case ExecRejected:
+		return "REJECTED"
+	default:
+		return fmt.Sprintf("UNKNOWN(%d)", status)
+	}
+}
 
 // OrderMsg is the 40-byte wire struct sent from Go SOR/Gateway to a C++ Matching Engine.
 type OrderMsg struct {
@@ -53,11 +99,11 @@ type OrderMsg struct {
 	OrderType uint8
 	BrokerID  uint32
 	OrderID   uint64
-	Price     int64  // In paise
-	Qty       uint64 // Shares
+	Price     int64  // In paise (or tickPort on MsgInitSession)
+	Qty       uint64 // Shares (or execPort on MsgInitSession)
 }
 
-func (m *OrderMsg) Encode(buf []byte) error {
+func (m OrderMsg) Encode(buf []byte) error {
 	if len(buf) < OrderMsgSize {
 		return ErrShortBuffer
 	}
@@ -77,11 +123,24 @@ func DecodeOrderMsg(buf []byte, out *OrderMsg) error {
 	if len(buf) < OrderMsgSize {
 		return ErrShortBuffer
 	}
+	msgType := buf[8]
+	side := buf[10]
+	orderType := buf[11]
+	if msgType > MsgDestroySession {
+		return fmt.Errorf("%w: OrderMsg.MsgType=%d", ErrInvalidWireField, msgType)
+	}
+	if side > SideAsk {
+		return fmt.Errorf("%w: OrderMsg.Side=%d", ErrInvalidWireField, side)
+	}
+	if orderType > OrderIOC {
+		return fmt.Errorf("%w: OrderMsg.OrderType=%d", ErrInvalidWireField, orderType)
+	}
+
 	out.SessionID = binary.LittleEndian.Uint64(buf[0:8])
-	out.MsgType = buf[8]
+	out.MsgType = msgType
 	out.VenueID = buf[9]
-	out.Side = buf[10]
-	out.OrderType = buf[11]
+	out.Side = side
+	out.OrderType = orderType
 	out.BrokerID = binary.LittleEndian.Uint32(buf[12:16])
 	out.OrderID = binary.LittleEndian.Uint64(buf[16:24])
 	out.Price = int64(binary.LittleEndian.Uint64(buf[24:32]))
@@ -90,6 +149,7 @@ func DecodeOrderMsg(buf []byte, out *OrderMsg) error {
 }
 
 // Tick is the 44-byte market data delta/snapshot/heartbeat broadcast by a C++ Matching Engine.
+// Wire layout requires 1-byte packing on the C++ side so sizeof(Tick) == 44.
 type Tick struct {
 	SessionID   uint64
 	VenueID     uint8
@@ -100,10 +160,10 @@ type Tick struct {
 	SeqNum      uint64
 	Price       int64
 	Qty         uint64
-	TimestampNs int64
+	TimestampNs uint32 // Truncated monotonic nanosecond timestamp (wraps every ~4.29s)
 }
 
-func (t *Tick) EncodeTick(buf []byte) error {
+func (t Tick) Encode(buf []byte) error {
 	if len(buf) < TickSize {
 		return ErrShortBuffer
 	}
@@ -116,23 +176,41 @@ func (t *Tick) EncodeTick(buf []byte) error {
 	binary.LittleEndian.PutUint64(buf[16:24], t.SeqNum)
 	binary.LittleEndian.PutUint64(buf[24:32], uint64(t.Price))
 	binary.LittleEndian.PutUint64(buf[32:40], t.Qty)
-	binary.LittleEndian.PutUint32(buf[40:44], uint32(t.TimestampNs))
+	binary.LittleEndian.PutUint32(buf[40:44], t.TimestampNs)
 	return nil
+}
+
+// EncodeTick preserves backwards compatibility with callers invoking EncodeTick.
+func (t Tick) EncodeTick(buf []byte) error {
+	return t.Encode(buf)
 }
 
 func DecodeTick(buf []byte, out *Tick) error {
 	if len(buf) < TickSize {
 		return ErrShortBuffer
 	}
+	side := buf[9]
+	msgType := buf[10]
+	action := buf[11]
+	if side > SideAsk {
+		return fmt.Errorf("%w: Tick.Side=%d", ErrInvalidWireField, side)
+	}
+	if msgType > MsgHeartbeat {
+		return fmt.Errorf("%w: Tick.MsgType=%d", ErrInvalidWireField, msgType)
+	}
+	if action > ActionCancel {
+		return fmt.Errorf("%w: Tick.Action=%d", ErrInvalidWireField, action)
+	}
+
 	out.SessionID = binary.LittleEndian.Uint64(buf[0:8])
 	out.VenueID = buf[8]
-	out.Side = buf[9]
-	out.MsgType = buf[10]
-	out.Action = buf[11]
+	out.Side = side
+	out.MsgType = msgType
+	out.Action = action
 	out.SeqNum = binary.LittleEndian.Uint64(buf[16:24])
 	out.Price = int64(binary.LittleEndian.Uint64(buf[24:32]))
 	out.Qty = binary.LittleEndian.Uint64(buf[32:40])
-	out.TimestampNs = int64(binary.LittleEndian.Uint32(buf[40:44]))
+	out.TimestampNs = binary.LittleEndian.Uint32(buf[40:44])
 	return nil
 }
 
@@ -149,7 +227,7 @@ type ExecReport struct {
 	LastQty   uint64
 }
 
-func (e *ExecReport) Encode(buf []byte) error {
+func (e ExecReport) Encode(buf []byte) error {
 	if len(buf) < ExecReportSize {
 		return ErrShortBuffer
 	}
@@ -169,10 +247,19 @@ func DecodeExecReport(buf []byte, out *ExecReport) error {
 	if len(buf) < ExecReportSize {
 		return ErrShortBuffer
 	}
+	status := buf[9]
+	side := buf[10]
+	if status > ExecRejected {
+		return fmt.Errorf("%w: ExecReport.Status=%d", ErrInvalidWireField, status)
+	}
+	if side > SideAsk {
+		return fmt.Errorf("%w: ExecReport.Side=%d", ErrInvalidWireField, side)
+	}
+
 	out.SessionID = binary.LittleEndian.Uint64(buf[0:8])
 	out.VenueID = buf[8]
-	out.Status = buf[9]
-	out.Side = buf[10]
+	out.Status = status
+	out.Side = side
 	out.BrokerID = binary.LittleEndian.Uint32(buf[12:16])
 	out.OrderID = binary.LittleEndian.Uint64(buf[16:24])
 	out.LastPrice = int64(binary.LittleEndian.Uint64(buf[24:32]))

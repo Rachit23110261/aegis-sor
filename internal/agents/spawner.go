@@ -5,7 +5,15 @@ import (
 	"math"
 	"math/rand/v2"
 	"sort"
+	"strings"
 	"sync"
+)
+
+const (
+	// MaxSocietyAgents caps total spawned brokers per session to prevent accidental OOMs.
+	MaxSocietyAgents = 5_000
+	// MaxCapitalPaise caps per-broker initial cash at ₹10,000 Cr to prevent int64 arithmetic overflow.
+	MaxCapitalPaise int64 = 10_000_00_00_000_00
 )
 
 // ParamRange defines a [Min, Max] interval sampled uniformly per broker.
@@ -37,6 +45,8 @@ type CohortSpec struct {
 	ID               string                `json:"id"`
 	Name             string                `json:"name"`
 	StrategyType     string                `json:"strategyType"`
+	CustomVersionID  string                `json:"customVersionId,omitempty"`
+	Visibility       string                `json:"visibility,omitempty"` // "own" or "blackbox"
 	AgentCount       int                   `json:"agentCount"`
 	MinCapitalRupees float64               `json:"minCapitalRupees"`
 	MaxCapitalRupees float64               `json:"maxCapitalRupees"`
@@ -54,16 +64,24 @@ type StrategyBuildContext struct {
 	RNG              *rand.Rand
 }
 
+func sanitizeFinite(v, fallback float64) float64 {
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return fallback
+	}
+	return v
+}
+
 func (c StrategyBuildContext) rangeFor(key string, fallbackLo, fallbackHi float64) (float64, float64) {
+	if fallbackHi < fallbackLo {
+		fallbackLo, fallbackHi = fallbackHi, fallbackLo
+	}
 	if r, ok := c.ParamRanges[key]; ok {
-		lo, hi := r.Min, r.Max
+		lo := sanitizeFinite(r.Min, fallbackLo)
+		hi := sanitizeFinite(r.Max, fallbackHi)
 		if hi < lo {
 			lo, hi = hi, lo
 		}
 		return lo, hi
-	}
-	if fallbackHi < fallbackLo {
-		fallbackLo, fallbackHi = fallbackHi, fallbackLo
 	}
 	return fallbackLo, fallbackHi
 }
@@ -76,7 +94,11 @@ func (c StrategyBuildContext) SampleInt(key string, fallbackLo, fallbackHi int) 
 	if hi <= lo {
 		return lo
 	}
-	return lo + int(c.RNG.Uint64N(uint64(hi-lo)+1))
+	span := uint64(hi) - uint64(lo)
+	if span == math.MaxUint64 {
+		return lo + int(c.RNG.Uint64())
+	}
+	return lo + int(c.RNG.Uint64N(span+1))
 }
 
 // SampleUint draws a unique unsigned integer in [Min, Max] for this broker.
@@ -87,7 +109,11 @@ func (c StrategyBuildContext) SampleUint(key string, fallbackLo, fallbackHi uint
 	if hi <= lo {
 		return lo
 	}
-	return lo + c.RNG.Uint64N((hi-lo)+1)
+	span := hi - lo
+	if span == math.MaxUint64 {
+		return lo + c.RNG.Uint64()
+	}
+	return lo + c.RNG.Uint64N(span+1)
 }
 
 // SampleFloat draws a unique float64 in [Min, Max] for this broker.
@@ -144,7 +170,10 @@ func ListRegisteredStrategies() []StrategyDescriptor {
 		out = append(out, entry.desc)
 	}
 	sort.Slice(out, func(i, j int) bool {
-		return out[i].Label < out[j].Label
+		if out[i].Label != out[j].Label {
+			return out[i].Label < out[j].Label
+		}
+		return out[i].Type < out[j].Type
 	})
 	return out
 }
@@ -171,11 +200,12 @@ func init() {
 			},
 		},
 		func(ctx StrategyBuildContext) Strategy {
+			numVenues := max(uint8(1), ctx.NumVenues)
 			return NewMeanReversionStrategy(MeanReversionParams{
 				Lookback:     max(2, ctx.SampleInt("lookback", 15, 80)),
 				DeviationBps: ctx.SampleFloat("deviationBps", 10.0, 55.0),
 				OrderQty:     ctx.SampleAffordableOrderQty("orderQty", 1, 25),
-				PreferredVnu: uint8((ctx.BrokerID % uint32(ctx.NumVenues)) + 1),
+				PreferredVnu: uint8((ctx.BrokerID % uint32(numVenues)) + 1),
 				Seed:         ctx.RNG.Uint64(),
 			})
 		},
@@ -263,19 +293,44 @@ type Population struct {
 }
 
 func (p *Population) Get(id uint32) *Broker {
+	if p == nil {
+		return nil
+	}
 	return p.byID[id]
+}
+
+func rupeesToPaiseClamped(rupees float64) int64 {
+	r := sanitizeFinite(rupees, 0)
+	if r <= 0 {
+		return 0
+	}
+	paiseF := math.Round(r * 100.0)
+	if paiseF >= float64(MaxCapitalPaise) {
+		return MaxCapitalPaise
+	}
+	return int64(paiseF)
 }
 
 func sampleInt64(rng *rand.Rand, lo, hi int64) int64 {
 	if hi <= lo {
 		return lo
 	}
-	return lo + int64(rng.Uint64N(uint64(hi-lo)+1))
+	span := uint64(hi - lo)
+	if span == math.MaxUint64 {
+		return lo + int64(rng.Uint64())
+	}
+	return lo + int64(rng.Uint64N(span+1))
 }
 
 // SpawnSociety instantiates all cohorts in the Strategy Society, uniformly randomizing
 // both starting capital and every strategy parameter within [Min, Max] per broker.
-func SpawnSociety(p0Paise int64, cohorts []CohortSpec, numVenues uint8, seed uint64) (*Population, error) {
+func SpawnSociety(
+	p0Paise int64,
+	cohorts []CohortSpec,
+	numVenues uint8,
+	seed uint64,
+	customAlphas map[string]*CompiledCustomStrategy,
+) (*Population, error) {
 	if p0Paise <= 0 {
 		p0Paise = 250_000
 	}
@@ -290,6 +345,9 @@ func SpawnSociety(p0Paise int64, cohorts []CohortSpec, numVenues uint8, seed uin
 	for _, c := range cohorts {
 		if c.AgentCount > 0 {
 			totalAgents += c.AgentCount
+			if totalAgents > MaxSocietyAgents {
+				return nil, fmt.Errorf("agents: total agent count exceeds max %d", MaxSocietyAgents)
+			}
 		}
 	}
 
@@ -308,14 +366,31 @@ func SpawnSociety(p0Paise int64, cohorts []CohortSpec, numVenues uint8, seed uin
 			continue
 		}
 
-		factory, err := getStrategyFactory(spec.StrategyType)
-		if err != nil {
-			return nil, err
+		customVerID := strings.TrimSpace(spec.CustomVersionID)
+		var compiledCustom *CompiledCustomStrategy
+		var factory StrategyFactory
+
+		if customVerID != "" {
+			var ok bool
+			compiledCustom, ok = customAlphas[customVerID]
+			if !ok || compiledCustom == nil {
+				return nil, fmt.Errorf("agents: custom strategy version %q not resolved", customVerID)
+			}
+		} else {
+			var err error
+			factory, err = getStrategyFactory(spec.StrategyType)
+			if err != nil {
+				return nil, err
+			}
 		}
 
-		label := spec.Name
+		label := strings.TrimSpace(spec.Name)
 		if label == "" {
-			label = fmt.Sprintf("%s #%d", spec.StrategyType, idx+1)
+			if compiledCustom != nil {
+				label = compiledCustom.Definition.StrategyName
+			} else {
+				label = fmt.Sprintf("%s #%d", spec.StrategyType, idx+1)
+			}
 		}
 		seenNames[label]++
 		if seenNames[label] > 1 {
@@ -323,8 +398,8 @@ func SpawnSociety(p0Paise int64, cohorts []CohortSpec, numVenues uint8, seed uin
 		}
 		pop.CohortOrder = append(pop.CohortOrder, label)
 
-		minCapPaise := int64(math.Round(max(0, spec.MinCapitalRupees) * 100))
-		maxCapPaise := int64(math.Round(max(0, spec.MaxCapitalRupees) * 100))
+		minCapPaise := rupeesToPaiseClamped(spec.MinCapitalRupees)
+		maxCapPaise := rupeesToPaiseClamped(spec.MaxCapitalRupees)
 		if maxCapPaise < minCapPaise {
 			minCapPaise, maxCapPaise = maxCapPaise, minCapPaise
 		}
@@ -335,14 +410,20 @@ func SpawnSociety(p0Paise int64, cohorts []CohortSpec, numVenues uint8, seed uin
 
 			cashPaise := sampleInt64(rng, minCapPaise, maxCapPaise)
 
-			strat := factory(StrategyBuildContext{
-				BrokerID:         id,
-				NumVenues:        numVenues,
-				InitialCashPaise: cashPaise,
-				P0Paise:          p0Paise,
-				ParamRanges:      spec.Params,
-				RNG:              rng,
-			})
+			var strat Strategy
+			if compiledCustom != nil {
+				clamped := SampleAndClampParams(compiledCustom.Definition.ParamSchema, spec.Params, rng)
+				strat = NewCustomDSLStrategy(compiledCustom, clamped, rng.Int64())
+			} else {
+				strat = factory(StrategyBuildContext{
+					BrokerID:         id,
+					NumVenues:        numVenues,
+					InitialCashPaise: cashPaise,
+					P0Paise:          p0Paise,
+					ParamRanges:      spec.Params,
+					RNG:              rng,
+				})
+			}
 
 			b := NewBroker(id, label, cashPaise, 0, 0, strat)
 			pop.Brokers = append(pop.Brokers, b)

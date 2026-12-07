@@ -2,6 +2,7 @@ package router
 
 import (
 	"errors"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -11,6 +12,13 @@ import (
 
 var (
 	ErrNoLiquidity = errors.New("sor: no executable liquidity at or better than limit price")
+)
+
+const (
+	// Disjoint ID namespace from passive broker orders (which start at 10_000_000)
+	childOrderIDOffset uint64 = 1_000_000_000_000
+	// Fallback TTL to expire unacknowledged in-flight reservations if a UDP packet is lost
+	inflightLiquidityTTLNs int64 = int64(250 * time.Millisecond)
 )
 
 // ParentOrder represents an incoming trading intent from an algorithm or strategy.
@@ -37,6 +45,17 @@ type OrderDispatcher interface {
 	Dispatch(order ChildOrder) error
 }
 
+type liquidityKey struct {
+	venueID uint8
+	side    uint8
+	price   int64
+}
+
+type inflightReservation struct {
+	qty         uint64
+	updatedAtNs int64
+}
+
 // SmartOrderRouter validates parent orders through RiskEngine, sweeps ConsolidatedBook,
 // slices liquidity across venues, and dispatches child orders.
 type SmartOrderRouter struct {
@@ -45,16 +64,22 @@ type SmartOrderRouter struct {
 	dispatcher OrderDispatcher
 	nextChild  atomic.Uint64
 
+	inflightMu        sync.Mutex
+	inflightLiquidity map[liquidityKey]inflightReservation
+
 	ParentOrdersRouted atomic.Uint64
 	ChildOrdersSent    atomic.Uint64
 }
 
 func NewSmartOrderRouter(book *orderbook.ConsolidatedBook, risk *RiskEngine, dispatcher OrderDispatcher) *SmartOrderRouter {
-	return &SmartOrderRouter{
-		book:       book,
-		risk:       risk,
-		dispatcher: dispatcher,
+	sor := &SmartOrderRouter{
+		book:              book,
+		risk:              risk,
+		dispatcher:        dispatcher,
+		inflightLiquidity: make(map[liquidityKey]inflightReservation, 256),
 	}
+	sor.nextChild.Store(childOrderIDOffset)
+	return sor
 }
 
 // RouteOrder validates a parent order, sweeps the consolidated L2 book across live venues,
@@ -75,7 +100,7 @@ func (sor *SmartOrderRouter) RouteOrder(parent ParentOrder) ([]ChildOrder, uint6
 		return nil, parent.Qty, ErrNoLiquidity
 	}
 
-	// 3. Slice Parent Order across venues until filled or book depth exhausted
+	// 3. Slice Parent Order across venues, subtracting liquidity already targeted by in-flight IOCs
 	remaining := parent.Qty
 	var children []ChildOrder
 	nowNs := time.Now().UnixNano()
@@ -84,10 +109,14 @@ func (sor *SmartOrderRouter) RouteOrder(parent ParentOrder) ([]ChildOrder, uint6
 		if remaining == 0 {
 			break
 		}
-		// Determine slice quantity: min(remaining, level qty)
+		availQty := sor.availableLevelQty(lvl.VenueID, parent.Side, lvl.Price, lvl.Qty, nowNs)
+		if availQty == 0 {
+			continue
+		}
+
 		sliceQty := remaining
-		if lvl.Qty < sliceQty {
-			sliceQty = lvl.Qty
+		if availQty < sliceQty {
+			sliceQty = availQty
 		}
 
 		child := ChildOrder{
@@ -100,10 +129,15 @@ func (sor *SmartOrderRouter) RouteOrder(parent ParentOrder) ([]ChildOrder, uint6
 			TimestampNs: nowNs,
 		}
 
+		sor.reserveInflightLiquidity(lvl.VenueID, parent.Side, lvl.Price, sliceQty, nowNs)
+
 		if sor.dispatcher != nil {
 			if err := sor.dispatcher.Dispatch(child); err != nil {
-				// Venue gateway failed: release unrouted reservation for this slice and stop
+				sor.ReleaseInflightLiquidity(lvl.VenueID, parent.Side, lvl.Price, sliceQty)
 				sor.risk.ReleaseReservation(parent.Side, remaining)
+				if len(children) > 0 {
+					sor.ParentOrdersRouted.Add(1)
+				}
 				return children, remaining, err
 			}
 		}
@@ -120,14 +154,67 @@ func (sor *SmartOrderRouter) RouteOrder(parent ParentOrder) ([]ChildOrder, uint6
 
 	if len(children) > 0 {
 		sor.ParentOrdersRouted.Add(1)
+		return children, remaining, nil
 	}
 
-	return children, remaining, nil
+	return nil, parent.Qty, ErrNoLiquidity
 }
 
 // OnExecutionFill updates confirmed inventory when a venue confirms a child order fill.
 func (sor *SmartOrderRouter) OnExecutionFill(side uint8, filledQty uint64) {
 	sor.risk.RecordFill(side, filledQty)
+}
+
+// OnExecutionCancel releases pending risk exposure when an IOC child slice is canceled or rejected.
+func (sor *SmartOrderRouter) OnExecutionCancel(side uint8, canceledQty uint64) {
+	sor.risk.ReleaseReservation(side, canceledQty)
+}
+
+// ReleaseInflightLiquidity frees targeted level depth once an execution report (fill/cancel/reject) arrives.
+func (sor *SmartOrderRouter) ReleaseInflightLiquidity(venueID uint8, side uint8, price int64, qty uint64) {
+	if qty == 0 {
+		return
+	}
+	key := liquidityKey{venueID: venueID, side: side, price: price}
+	sor.inflightMu.Lock()
+	if cur, ok := sor.inflightLiquidity[key]; ok {
+		if cur.qty <= qty {
+			delete(sor.inflightLiquidity, key)
+		} else {
+			cur.qty -= qty
+			sor.inflightLiquidity[key] = cur
+		}
+	}
+	sor.inflightMu.Unlock()
+}
+
+func (sor *SmartOrderRouter) availableLevelQty(venueID uint8, side uint8, price int64, displayedQty uint64, nowNs int64) uint64 {
+	key := liquidityKey{venueID: venueID, side: side, price: price}
+	sor.inflightMu.Lock()
+	defer sor.inflightMu.Unlock()
+
+	cur, ok := sor.inflightLiquidity[key]
+	if !ok {
+		return displayedQty
+	}
+	if nowNs-cur.updatedAtNs > inflightLiquidityTTLNs {
+		delete(sor.inflightLiquidity, key)
+		return displayedQty
+	}
+	if displayedQty <= cur.qty {
+		return 0
+	}
+	return displayedQty - cur.qty
+}
+
+func (sor *SmartOrderRouter) reserveInflightLiquidity(venueID uint8, side uint8, price int64, qty uint64, nowNs int64) {
+	key := liquidityKey{venueID: venueID, side: side, price: price}
+	sor.inflightMu.Lock()
+	cur := sor.inflightLiquidity[key]
+	cur.qty += qty
+	cur.updatedAtNs = nowNs
+	sor.inflightLiquidity[key] = cur
+	sor.inflightMu.Unlock()
 }
 
 // Helper for readable side labels in logs/metrics

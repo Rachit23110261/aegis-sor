@@ -2,6 +2,7 @@ package orderbook
 
 import (
 	"math"
+	"slices"
 	"sync"
 
 	"github.com/Rachit23110261/aegis-sor.git/internal/protocol"
@@ -64,7 +65,6 @@ func NewConsolidatedBook(sessionID uint64, venueIDs ...uint8) *ConsolidatedBook 
 		}
 	}
 	return cb
-
 }
 
 // Snapshots returns the default 8-level L2 depth snapshot for all venues.
@@ -116,11 +116,13 @@ func (cb *ConsolidatedBook) ApplyTick(t protocol.Tick) {
 		return
 	}
 
+	seqGap := false
 	if t.SeqNum > 0 {
 		if vb.LastSeq > 0 && t.SeqNum <= vb.LastSeq {
 			return
 		}
 		if vb.LastSeq > 0 && t.SeqNum > vb.LastSeq+1 {
+			seqGap = true
 			vb.Stale = true
 			vb.Active = false
 			vb.inSnapshot = false
@@ -137,6 +139,12 @@ func (cb *ConsolidatedBook) ApplyTick(t protocol.Tick) {
 
 	if t.MsgType == protocol.MsgSnapshot {
 		if t.Action == protocol.ActionAdd {
+			if seqGap {
+				// First packet(s) of this snapshot were dropped; poison until ActionCancel
+				vb.inSnapshot = true
+				vb.snapValid = false
+				return
+			}
 			if !vb.inSnapshot {
 				vb.inSnapshot = true
 				vb.snapValid = true
@@ -146,7 +154,7 @@ func (cb *ConsolidatedBook) ApplyTick(t protocol.Tick) {
 			if vb.snapValid && t.Price > 0 && t.Qty > 0 {
 				if t.Side == protocol.SideBid {
 					vb.snapBids[t.Price] = t.Qty
-				} else {
+				} else if t.Side == protocol.SideAsk {
 					vb.snapAsks[t.Price] = t.Qty
 				}
 			}
@@ -154,14 +162,17 @@ func (cb *ConsolidatedBook) ApplyTick(t protocol.Tick) {
 		}
 
 		if t.Action == protocol.ActionCancel && t.Price == 0 {
-			if vb.inSnapshot && vb.snapValid {
+			// Commit if multi-packet snapshot was contiguous, OR if book is genuinely empty with no gap
+			if !seqGap && ((vb.inSnapshot && vb.snapValid) || !vb.inSnapshot) {
 				clear(vb.Bids)
 				clear(vb.Asks)
-				for p, q := range vb.snapBids {
-					vb.Bids[p] = q
-				}
-				for p, q := range vb.snapAsks {
-					vb.Asks[p] = q
+				if vb.inSnapshot {
+					for p, q := range vb.snapBids {
+						vb.Bids[p] = q
+					}
+					for p, q := range vb.snapAsks {
+						vb.Asks[p] = q
+					}
 				}
 				vb.recomputeBestBid()
 				vb.recomputeBestAsk()
@@ -175,7 +186,10 @@ func (cb *ConsolidatedBook) ApplyTick(t protocol.Tick) {
 		return
 	}
 
-	if vb.Stale {
+	if vb.Stale || t.Price <= 0 {
+		return
+	}
+	if t.Side != protocol.SideBid && t.Side != protocol.SideAsk {
 		return
 	}
 
@@ -190,24 +204,35 @@ func (cb *ConsolidatedBook) ApplyTick(t protocol.Tick) {
 	case protocol.ActionAdd, protocol.ActionUpdate:
 		if t.Qty == 0 {
 			delete(levels, t.Price)
+			if t.Side == protocol.SideBid && t.Price == vb.BestBid {
+				vb.recomputeBestBid()
+			} else if t.Side == protocol.SideAsk && t.Price == vb.BestAsk {
+				vb.recomputeBestAsk()
+			}
 		} else {
 			levels[t.Price] = t.Qty
+			if t.Side == protocol.SideBid && t.Price > vb.BestBid {
+				vb.BestBid = t.Price
+			} else if t.Side == protocol.SideAsk && (vb.BestAsk == 0 || t.Price < vb.BestAsk) {
+				vb.BestAsk = t.Price
+			}
 		}
 	case protocol.ActionCancel:
 		delete(levels, t.Price)
-	}
-
-	if t.Side == protocol.SideBid {
-		vb.recomputeBestBid()
-	} else {
-		vb.recomputeBestAsk()
+		if t.Side == protocol.SideBid && t.Price == vb.BestBid {
+			vb.recomputeBestBid()
+		} else if t.Side == protocol.SideAsk && t.Price == vb.BestAsk {
+			vb.recomputeBestAsk()
+		}
+	default:
+		return
 	}
 
 	cb.recomputeNBBO()
 }
 
 func (vb *VenueL2Book) recomputeBestBid() {
-	var maxBid int64 = 0
+	var maxBid int64
 	for price, qty := range vb.Bids {
 		if qty > 0 && price > maxBid {
 			maxBid = price
@@ -291,7 +316,7 @@ func (cb *ConsolidatedBook) SweepLiquidity(side uint8, limitPrice int64) []Quote
 					quotes = append(quotes, Quote{VenueID: vb.VenueID, Price: price, Qty: qty})
 				}
 			}
-		} else {
+		} else if side == protocol.SideAsk {
 			for price, qty := range vb.Bids {
 				if qty > 0 && price >= limitPrice {
 					quotes = append(quotes, Quote{VenueID: vb.VenueID, Price: price, Qty: qty})
@@ -300,24 +325,33 @@ func (cb *ConsolidatedBook) SweepLiquidity(side uint8, limitPrice int64) []Quote
 		}
 	}
 
-	for i := 1; i < len(quotes); i++ {
-		j := i
-		for j > 0 {
-			swap := false
+	slices.SortFunc(quotes, func(a, b Quote) int {
+		if a.Price != b.Price {
 			if side == protocol.SideBid {
-				swap = quotes[j].Price < quotes[j-1].Price ||
-					(quotes[j].Price == quotes[j-1].Price && quotes[j].Qty > quotes[j-1].Qty)
-			} else {
-				swap = quotes[j].Price > quotes[j-1].Price ||
-					(quotes[j].Price == quotes[j-1].Price && quotes[j].Qty > quotes[j-1].Qty)
+				if a.Price < b.Price {
+					return -1
+				}
+				return 1
 			}
-			if !swap {
-				break
+			if a.Price > b.Price {
+				return -1
 			}
-			quotes[j], quotes[j-1] = quotes[j-1], quotes[j]
-			j--
+			return 1
 		}
-	}
+		if a.Qty != b.Qty {
+			if a.Qty > b.Qty {
+				return -1
+			}
+			return 1
+		}
+		if a.VenueID < b.VenueID {
+			return -1
+		}
+		if a.VenueID > b.VenueID {
+			return 1
+		}
+		return 0
+	})
 
 	return quotes
 }
@@ -359,11 +393,15 @@ func (cb *ConsolidatedBook) GetDepthSnapshot(maxLevels int) []VenueBookSnapshot 
 				bids = append(bids, DepthLevel{Price: p, Qty: q})
 			}
 		}
-		for a := 1; a < len(bids); a++ {
-			for b := a; b > 0 && bids[b].Price > bids[b-1].Price; b-- {
-				bids[b], bids[b-1] = bids[b-1], bids[b]
+		slices.SortFunc(bids, func(a, b DepthLevel) int {
+			if a.Price > b.Price {
+				return -1
 			}
-		}
+			if a.Price < b.Price {
+				return 1
+			}
+			return 0
+		})
 		if len(bids) > maxLevels {
 			bids = bids[:maxLevels]
 		}
@@ -374,11 +412,15 @@ func (cb *ConsolidatedBook) GetDepthSnapshot(maxLevels int) []VenueBookSnapshot 
 				asks = append(asks, DepthLevel{Price: p, Qty: q})
 			}
 		}
-		for a := 1; a < len(asks); a++ {
-			for b := a; b > 0 && asks[b].Price < asks[b-1].Price; b-- {
-				asks[b], asks[b-1] = asks[b-1], asks[b]
+		slices.SortFunc(asks, func(a, b DepthLevel) int {
+			if a.Price < b.Price {
+				return -1
 			}
-		}
+			if a.Price > b.Price {
+				return 1
+			}
+			return 0
+		})
 		if len(asks) > maxLevels {
 			asks = asks[:maxLevels]
 		}

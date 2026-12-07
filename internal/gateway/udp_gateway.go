@@ -23,7 +23,7 @@ type UDPGateway struct {
 	venueConns map[uint8]*net.UDPConn
 	execConn   *net.UDPConn
 	pop        *agents.Population
-	sor        *router.SmartOrderRouter
+	sor        atomic.Pointer[router.SmartOrderRouter]
 
 	activeBroker atomic.Uint32
 
@@ -49,15 +49,22 @@ func NewUDPGateway(sessionID uint64, venueAddrs map[uint8]string, execListenAddr
 	_ = execConn.SetReadBuffer(4 * 1024 * 1024)
 
 	conns := make(map[uint8]*net.UDPConn, len(venueAddrs))
+	closeAll := func() {
+		_ = execConn.Close()
+		for _, c := range conns {
+			_ = c.Close()
+		}
+	}
+
 	for venueID, addrStr := range venueAddrs {
 		raddr, err := net.ResolveUDPAddr("udp", addrStr)
 		if err != nil {
-			execConn.Close()
+			closeAll()
 			return nil, fmt.Errorf("gateway: resolve venue %d addr %s: %w", venueID, addrStr, err)
 		}
 		conn, err := net.DialUDP("udp", nil, raddr)
 		if err != nil {
-			execConn.Close()
+			closeAll()
 			return nil, fmt.Errorf("gateway: dial venue %d (%s): %w", venueID, addrStr, err)
 		}
 		_ = conn.SetWriteBuffer(4 * 1024 * 1024)
@@ -120,11 +127,19 @@ func (g *UDPGateway) DestroyRemoteSessions() {
 }
 
 func (g *UDPGateway) AttachSOR(sor *router.SmartOrderRouter) {
-	g.sor = sor
+	g.sor.Store(sor)
 }
 
 func (g *UDPGateway) SetActiveBroker(brokerID uint32) {
 	g.activeBroker.Store(brokerID)
+}
+
+// IsOrderOpen reports whether an order is still resting or awaiting terminal execution reports.
+func (g *UDPGateway) IsOrderOpen(orderID uint64) bool {
+	g.mu.Lock()
+	_, open := g.inflight[orderID]
+	g.mu.Unlock()
+	return open
 }
 
 func (g *UDPGateway) Dispatch(child router.ChildOrder) error {
@@ -150,7 +165,11 @@ func (g *UDPGateway) Dispatch(child router.ChildOrder) error {
 		Qty:       child.Qty,
 	}
 
-	return g.sendInternal(msg, true)
+	if err := g.sendInternal(msg, true); err != nil {
+		b.ReleaseReservation(child.Side, child.Price, child.Qty)
+		return err
+	}
+	return nil
 }
 
 func (g *UDPGateway) SendDirectOrder(msg protocol.OrderMsg) error {
@@ -158,12 +177,16 @@ func (g *UDPGateway) SendDirectOrder(msg protocol.OrderMsg) error {
 	return g.sendInternal(msg, false)
 }
 
-// sendInternal sends an order message to the appropriate venue and tracks
-// it if it's a new order.
+// sendInternal sends an order message to the appropriate venue and tracks it if it is a new order.
 func (g *UDPGateway) sendInternal(msg protocol.OrderMsg, isSOR bool) error {
 	conn, ok := g.venueConns[msg.VenueID]
 	if !ok {
 		return fmt.Errorf("gateway: unknown venue %d", msg.VenueID)
+	}
+
+	var buf [protocol.OrderMsgSize]byte
+	if err := msg.Encode(buf[:]); err != nil {
+		return err
 	}
 
 	if msg.MsgType == protocol.MsgNewOrder {
@@ -177,12 +200,12 @@ func (g *UDPGateway) sendInternal(msg protocol.OrderMsg, isSOR bool) error {
 		g.mu.Unlock()
 	}
 
-	var buf [protocol.OrderMsgSize]byte
-	if err := msg.Encode(buf[:]); err != nil {
-		return err
-	}
-
 	if _, err := conn.Write(buf[:]); err != nil {
+		if msg.MsgType == protocol.MsgNewOrder {
+			g.mu.Lock()
+			delete(g.inflight, msg.OrderID)
+			g.mu.Unlock()
+		}
 		return err
 	}
 
@@ -240,15 +263,30 @@ func (g *UDPGateway) ListenExecReports(stopCh <-chan struct{}) {
 			}
 			g.mu.Unlock()
 
+			sor := g.sor.Load()
 			if rep.Status == protocol.ExecFilled || rep.Status == protocol.ExecPartial {
 				g.fillsSettled.Add(1)
 				if rep.Side == protocol.SideBid {
 					g.totalVolume.Add(rep.LastQty)
 				}
-				if found && meta.isSOR && g.sor != nil {
-					g.sor.OnExecutionFill(rep.Side, rep.LastQty)
+				if found && meta.isSOR && sor != nil {
+					sor.OnExecutionFill(rep.Side, rep.LastQty)
+					sor.ReleaseInflightLiquidity(rep.VenueID, rep.Side, meta.limitPrice, rep.LastQty)
 				}
 			}
+
+			if rep.Status == protocol.ExecCanceled || rep.Status == protocol.ExecRejected {
+				if found && meta.isSOR && sor != nil {
+					unfilled := meta.remQty
+					if unfilled == 0 {
+						unfilled = rep.LastQty
+					}
+					sor.OnExecutionCancel(rep.Side, unfilled)
+					sor.ReleaseInflightLiquidity(rep.VenueID, rep.Side, meta.limitPrice, unfilled)
+				}
+			}
+			// Note: once internal/router/sor.go is updated with OnExecutionCancel,
+			// release meta.remQty on ExecCanceled / ExecRejected when found && meta.isSOR.
 
 			brokerID := rep.BrokerID
 			if found {

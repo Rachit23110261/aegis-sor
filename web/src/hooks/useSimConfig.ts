@@ -1,101 +1,255 @@
-import { useEffect, useState } from "react";
-import {
-  buildDefaultParams,
-  DEFAULT_STRATEGIES,
-  INITIAL_SIM_CONFIG,
-} from "../constants/simulation";
+import { useCallback, useEffect, useState } from "react";
+import { useAuth } from "../context/AuthContext";
 import type {
+  BuiltinStrategyDescriptor,
   CohortSpec,
+  CustomStrategyCatalogItem,
+  ParamRange,
   SimConfig,
-  StrategyDescriptor,
-} from "../types/telemetry";
+  StrategyCatalog,
+  StrategyParamSpec,
+  StrategyVersionItem,
+} from "../types/Strategy";
+
+const DEFAULT_COHORTS: CohortSpec[] = [
+  {
+    id: "grp-1",
+    name: "Retail Mean Reversion (25K–1.5L)",
+    strategyType: "mean_reversion",
+    agentCount: 1,
+    minCapitalRupees: 25_000,
+    maxCapitalRupees: 150_000,
+    params: {
+      lookback: { min: 10, max: 45 },
+      deviationBps: { min: 2, max: 14 },
+      orderQty: { min: 1, max: 5 },
+    },
+  },
+  {
+    id: "grp-2",
+    name: "Momentum Takers (2L–5L)",
+    strategyType: "momentum",
+    agentCount: 1,
+    minCapitalRupees: 200_000,
+    maxCapitalRupees: 500_000,
+    params: {
+      fastWindow: { min: 4, max: 10 },
+      slowWindow: { min: 15, max: 40 },
+      breakoutBps: { min: 2, max: 12 },
+      orderQty: { min: 2, max: 8 },
+      cooldownTicks: { min: 2, max: 8 },
+    },
+  },
+  {
+    id: "grp-3",
+    name: "Institutional MR (15L–30L)",
+    strategyType: "mean_reversion",
+    agentCount: 1,
+    minCapitalRupees: 1_500_000,
+    maxCapitalRupees: 3_000_000,
+    params: {
+      lookback: { min: 15, max: 60 },
+      deviationBps: { min: 3, max: 18 },
+      orderQty: { min: 5, max: 25 },
+    },
+  },
+];
+
+export function getLatestVersion(item: CustomStrategyCatalogItem): StrategyVersionItem | undefined {
+  if (!item.versions || item.versions.length === 0) return undefined;
+  return item.versions[0]; // Sorted by version_num DESC from Postgres
+}
+
+export function extractCustomSchema(item: CustomStrategyCatalogItem): StrategyParamSpec[] {
+  return getLatestVersion(item)?.paramSchema ?? [];
+}
+
+function buildDefaultParams(specs: StrategyParamSpec[]): Record<string, ParamRange> {
+  const out: Record<string, ParamRange> = {};
+  for (const p of specs) {
+    out[p.key] = { min: p.defaultMin, max: p.defaultMax };
+  }
+  return out;
+}
 
 export function useSimConfig() {
-  const [strategies, setStrategies] =
-    useState<StrategyDescriptor[]>(DEFAULT_STRATEGIES);
-  const [cfg, setCfg] = useState<SimConfig>(INITIAL_SIM_CONFIG);
+  const { user } = useAuth();
 
-  useEffect(() => {
-    fetch("http://localhost:8080/api/strategies")
-      .then((res) => (res.ok ? res.json() : null))
-      .then((list: StrategyDescriptor[] | null) => {
-        if (Array.isArray(list) && list.length > 0) {
-          setStrategies(list);
-        }
-      })
-      .catch(() => {
-        // Keep DEFAULT_STRATEGIES fallback
+  const [catalog, setCatalog] = useState<StrategyCatalog>({
+    builtin: [],
+    mine: [],
+    blackboxOpponents: [],
+  });
+
+  const [cfg, setCfg] = useState<SimConfig>({
+    p0Rupees: 2500,
+    cohorts: DEFAULT_COHORTS,
+    totalTicks: 1000,
+    tickIntervalMs: 2,
+    seed: 42,
+  });
+
+  const refreshCatalog = useCallback(async () => {
+    try {
+      const catRes = await fetch("/api/strategies/catalog", {
+        credentials: "include",
       });
+      if (catRes.ok) {
+        const data = (await catRes.json()) as Partial<StrategyCatalog>;
+        setCatalog({
+          builtin: data.builtin ?? [],
+          mine: data.mine ?? [],
+          blackboxOpponents: data.blackboxOpponents ?? [],
+        });
+        return;
+      }
+    } catch {
+      // Fallback below
+    }
+
+    try {
+      const res = await fetch("/api/strategies");
+      if (res.ok) {
+        const builtin = (await res.json()) as BuiltinStrategyDescriptor[];
+        setCatalog({ builtin: builtin ?? [], mine: [], blackboxOpponents: [] });
+      }
+    } catch {
+      // Keep current catalog on transient failure
+    }
   }, []);
 
-  const updateConfig = (patch: Partial<SimConfig>) => {
+  useEffect(() => {
+    void refreshCatalog();
+  }, [refreshCatalog, user?.id]);
+
+  const updateConfig = useCallback((patch: Partial<SimConfig>) => {
     setCfg((prev) => ({ ...prev, ...patch }));
-  };
+  }, []);
 
-  const addCohortGroup = () => {
-    const defaultStrat = strategies[0] ?? DEFAULT_STRATEGIES[0];
-    const idx = cfg.cohorts.length + 1;
-    setCfg((prev) => ({
-      ...prev,
-      cohorts: [
-        ...prev.cohorts,
-        {
-          id: `grp-${Date.now()}`,
-          name: `${defaultStrat.label} #${idx}`,
-          strategyType: defaultStrat.type,
-          agentCount: 50,
-          minCapitalRupees: 10000,
-          maxCapitalRupees: 50000,
-          params: buildDefaultParams(defaultStrat),
-        },
-      ],
-    }));
-  };
+  const addCohortGroup = useCallback(
+    (preset?: Partial<CohortSpec>) => {
+      const firstBuiltin = catalog.builtin[0];
+      const defaultType = preset?.strategyType ?? firstBuiltin?.type ?? "mean_reversion";
+      const defaultParams =
+        preset?.params ?? (firstBuiltin ? buildDefaultParams(firstBuiltin.params) : {});
 
-  const updateCohort = (id: string, patch: Partial<CohortSpec>) => {
+      const newCohort: CohortSpec = {
+        id: `grp-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+        name: preset?.name ?? `${firstBuiltin?.label ?? "New Cohort"}`,
+        strategyType: defaultType,
+        customVersionId: preset?.customVersionId,
+        visibility: preset?.visibility,
+        agentCount: preset?.agentCount ?? 25,
+        minCapitalRupees: preset?.minCapitalRupees ?? 50_000,
+        maxCapitalRupees: preset?.maxCapitalRupees ?? 200_000,
+        params: defaultParams,
+      };
+
+      setCfg((prev) => ({
+        ...prev,
+        cohorts: [...prev.cohorts, newCohort],
+      }));
+    },
+    [catalog.builtin]
+  );
+
+  const selectCohortStrategy = useCallback(
+    (cohortId: string, selectionValue: string) => {
+      setCfg((prev) => ({
+        ...prev,
+        cohorts: prev.cohorts.map((c) => {
+          if (c.id !== cohortId) return c;
+
+          if (selectionValue.startsWith("own:")) {
+            const verId = selectionValue.slice("own:".length);
+            const found = catalog.mine.find((m) =>
+              m.versions?.some((v) => v.id === verId)
+            );
+            const matchedVer = found?.versions?.find((v) => v.id === verId);
+            const schema = matchedVer?.paramSchema ?? [];
+            return {
+              ...c,
+              strategyType: "custom_dsl",
+              customVersionId: verId,
+              visibility: "own",
+              name: found ? `${found.name} (Custom)` : c.name,
+              params: buildDefaultParams(schema),
+            };
+          }
+
+          if (selectionValue.startsWith("blackbox:")) {
+            const verId = selectionValue.slice("blackbox:".length);
+            const found = catalog.blackboxOpponents.find(
+              (b) => b.latestVersionId === verId
+            );
+            const author = found?.ownerUsername || "Community";
+            return {
+              ...c,
+              strategyType: "blackbox",
+              customVersionId: verId,
+              visibility: "blackbox",
+              name: found ? `${found.name} (@${author})` : "Black-Box Opponent",
+              params: {},
+            };
+          }
+
+          const builtin = catalog.builtin.find((b) => b.type === selectionValue);
+          return {
+            ...c,
+            strategyType: selectionValue,
+            customVersionId: undefined,
+            visibility: undefined,
+            name: builtin ? builtin.label : c.name,
+            params: builtin ? buildDefaultParams(builtin.params) : {},
+          };
+        }),
+      }));
+    },
+    [catalog]
+  );
+
+  const updateCohort = useCallback((id: string, patch: Partial<CohortSpec>) => {
     setCfg((prev) => ({
       ...prev,
       cohorts: prev.cohorts.map((c) => (c.id === id ? { ...c, ...patch } : c)),
     }));
-  };
+  }, []);
 
-  const updateCohortParam = (
-    cohortId: string,
-    paramKey: string,
-    bound: "min" | "max",
-    value: number
-  ) => {
+  const updateCohortParam = useCallback(
+    (id: string, paramKey: string, bound: "min" | "max", value: number) => {
+      setCfg((prev) => ({
+        ...prev,
+        cohorts: prev.cohorts.map((c) => {
+          if (c.id !== id) return c;
+          const existing = c.params[paramKey] ?? { min: value, max: value };
+          return {
+            ...c,
+            params: {
+              ...c.params,
+              [paramKey]: { ...existing, [bound]: value },
+            },
+          };
+        }),
+      }));
+    },
+    []
+  );
+
+  const removeCohort = useCallback((id: string) => {
     setCfg((prev) => ({
       ...prev,
-      cohorts: prev.cohorts.map((c) => {
-        if (c.id !== cohortId) return c;
-        const current = c.params[paramKey] ?? { min: value, max: value };
-        return {
-          ...c,
-          params: {
-            ...c.params,
-            [paramKey]: { ...current, [bound]: value },
-          },
-        };
-      }),
+      cohorts: prev.cohorts.filter((c) => c.id !== id),
     }));
-  };
-
-  const removeCohort = (id: string) => {
-    setCfg((prev) => {
-      if (prev.cohorts.length <= 1) return prev;
-      return {
-        ...prev,
-        cohorts: prev.cohorts.filter((c) => c.id !== id),
-      };
-    });
-  };
+  }, []);
 
   return {
     cfg,
-    strategies,
+    catalog,
+    strategies: catalog.builtin,
+    refreshCatalog,
     updateConfig,
     addCohortGroup,
+    selectCohortStrategy,
     updateCohort,
     updateCohortParam,
     removeCohort,

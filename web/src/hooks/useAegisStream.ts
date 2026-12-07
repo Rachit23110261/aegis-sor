@@ -1,14 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { PricePoint, SimConfig, TickTelemetry } from "../types/telemetry";
+import type { SimConfig } from "../types/Strategy";
 
-const API_BASE = "http://localhost:8080";
-const WS_URL = "ws://localhost:8080/ws";
-const MAX_HISTORY = 300;
+const MAX_HISTORY = 25_000;
 
 export function useAegisStream() {
-  const [data, setData] = useState<TickTelemetry | null>(null);
-  const [history, setHistory] = useState<PricePoint[]>([]);
+  const [data, setData] = useState<any>(null);
+  const [history, setHistory] = useState<any[]>([]);
   const [connected, setConnected] = useState(false);
+  const [lastError, setLastError] = useState<string | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
 
   useEffect(() => {
@@ -17,7 +16,8 @@ export function useAegisStream() {
 
     const connect = () => {
       if (disposed) return;
-      const ws = new WebSocket(WS_URL);
+      const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+      const ws = new WebSocket(`${proto}//${window.location.host}/ws`);
       wsRef.current = ws;
 
       ws.onopen = () => {
@@ -27,47 +27,27 @@ export function useAegisStream() {
       ws.onmessage = (ev) => {
         if (disposed) return;
         try {
-          const frame = JSON.parse(ev.data) as TickTelemetry;
-          if (!frame || typeof frame.tick !== "number") return;
-
-          setData(frame);
-
-          if (frame.tick > 0 && frame.midPrice > 0) {
-            const cohortPnls: Record<string, number> = {};
-            for (const c of frame.cohorts ?? []) {
-              cohortPnls[c.name] = c.totalPnlRupees ?? 0;
-            }
-
-            const point: PricePoint = {
-              tick: frame.tick,
-              mid: frame.midPrice,
-              bid: frame.bestBid > 0 ? frame.bestBid : frame.midPrice,
-              ask: frame.bestAsk > 0 ? frame.bestAsk : frame.midPrice,
-              cohortPnls,
-            };
-
+          const parsed = JSON.parse(ev.data);
+          setData(parsed);
+          if (parsed.tick > 0) {
             setHistory((prev) => {
-              // Reset chart buffer automatically when a new session starts at lower tick
-              if (prev.length > 0 && frame.tick < prev[prev.length - 1].tick) {
-                return [point];
-              }
-              const next = [...prev, point];
+              const lastTick = prev.length > 0 ? prev[prev.length - 1].tick : 0;
+              // Reset buffer automatically if a new simulation session restarted at a lower tick
+              const base = parsed.tick < lastTick ? [] : prev;
+              const next = [...base, parsed];
               return next.length > MAX_HISTORY ? next.slice(next.length - MAX_HISTORY) : next;
             });
           }
         } catch {
-          // Ignore malformed frames
+          // Ignore malformed frame
         }
       };
 
       ws.onclose = () => {
-        if (disposed) return;
-        setConnected(false);
-        reconnectTimer = window.setTimeout(connect, 1000);
-      };
-
-      ws.onerror = () => {
-        ws.close();
+        if (!disposed) {
+          setConnected(false);
+          reconnectTimer = window.setTimeout(connect, 1000);
+        }
       };
     };
 
@@ -75,49 +55,68 @@ export function useAegisStream() {
 
     return () => {
       disposed = true;
-      if (reconnectTimer !== undefined) window.clearTimeout(reconnectTimer);
-      wsRef.current?.close();
+      if (reconnectTimer) window.clearTimeout(reconnectTimer);
+      const ws = wsRef.current;
+      if (ws) {
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.close();
+        } else if (ws.readyState === WebSocket.CONNECTING) {
+          ws.addEventListener("open", () => ws.close(), { once: true });
+        }
+      }
     };
   }, []);
 
-  const startSimulation = useCallback(async (cfg: SimConfig) => {
-    setHistory([]);
-    await fetch(`${API_BASE}/api/control/start`, {
+  const postControl = useCallback(async (path: string, body?: unknown) => {
+    setLastError(null);
+    const res = await fetch(path, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(cfg),
+      headers: body !== undefined ? { "Content-Type": "application/json" } : undefined,
+      credentials: "include",
+      body: body !== undefined ? JSON.stringify(body) : undefined,
     });
+    if (!res.ok) {
+      const msg = (await res.text()).trim() || `HTTP ${res.status}`;
+      setLastError(msg);
+      console.error(`Control request ${path} failed (${res.status}):`, msg);
+      throw new Error(msg);
+    }
   }, []);
 
-  const stopSimulation = useCallback(async () => {
-    await fetch(`${API_BASE}/api/control/stop`, { method: "POST" });
-  }, []);
+  const startSimulation = useCallback(
+    async (cfg: SimConfig) => {
+      setHistory([]);
+      await postControl("/api/control/start", cfg);
+    },
+    [postControl]
+  );
 
-  const togglePause = useCallback(async (pause: boolean) => {
-    const endpoint = pause ? "/api/control/pause" : "/api/control/resume";
-    await fetch(`${API_BASE}${endpoint}`, { method: "POST" });
-  }, []);
+  const stopSimulation = useCallback(
+    async () => postControl("/api/control/stop"),
+    [postControl]
+  );
 
-  const toggleKillSwitch = useCallback(async (active: boolean) => {
-    await fetch(`${API_BASE}/api/control/kill-switch`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ active }),
-    });
-  }, []);
+  const togglePause = useCallback(
+    async (paused: boolean) => postControl("/api/control/pause", { paused }),
+    [postControl]
+  );
 
-  const toggleVenue = useCallback(async (venueId: number, active: boolean) => {
-    await fetch(`${API_BASE}/api/control/venue`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ venueId, active }),
-    });
-  }, []);
+  const toggleKillSwitch = useCallback(
+    async (active: boolean) => postControl("/api/control/killswitch", { active }),
+    [postControl]
+  );
+
+  const toggleVenue = useCallback(
+    async (venueId: number, active: boolean) =>
+      postControl("/api/control/venue", { venueId, active }),
+    [postControl]
+  );
 
   return {
     data,
     history,
     connected,
+    lastError,
     startSimulation,
     stopSimulation,
     togglePause,

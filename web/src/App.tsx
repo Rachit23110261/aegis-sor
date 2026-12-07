@@ -1,5 +1,11 @@
+import { useState } from "react";
+import { AlphaStudio } from "./components/AlphaStudio";
 import { CohortLedgerTable } from "./components/CohortLedgerTable";
 import { ControlBar } from "./components/ControlBar";
+import {
+  LeaderboardWorkspace,
+  type LeaderboardEntry,
+} from "./components/LeaderBoardWorkSpace";
 import { PriceAndPnlChart } from "./components/PriceAndPnlChart";
 import { StrategySocietyBuilder } from "./components/StrategySocietyBuilder";
 import { TelemetryKpiStrip } from "./components/TelemetryKpiStrip";
@@ -8,9 +14,12 @@ import {
   VenueOrderBookCard,
   type VenueTelemetry,
 } from "./components/VenueOrderBookCard";
+import { useAuth } from "./context/AuthContext";
 import { useAegisStream } from "./hooks/useAegisStream";
 import { useSimConfig } from "./hooks/useSimConfig";
 import "./App.css";
+
+type WorkspaceTab = "terminal" | "setup" | "ide" | "leaderboard";
 
 const FALLBACK_VENUES: VenueTelemetry[] = [1, 2, 3].map((id) => ({
   venueId: id,
@@ -24,6 +33,10 @@ const FALLBACK_VENUES: VenueTelemetry[] = [1, 2, 3].map((id) => ({
 }));
 
 export function App() {
+  const { user, loading: authLoading } = useAuth();
+  const [activeTab, setActiveTab] = useState<WorkspaceTab>("terminal");
+  const [editingStrategyId, setEditingStrategyId] = useState<string | undefined>();
+
   const {
     data,
     history,
@@ -37,9 +50,11 @@ export function App() {
 
   const {
     cfg,
-    strategies,
+    catalog,
+    refreshCatalog,
     updateConfig,
     addCohortGroup,
+    selectCohortStrategy,
     updateCohort,
     updateCohortParam,
     removeCohort,
@@ -49,12 +64,33 @@ export function App() {
   const isPaused = Boolean(data?.paused);
   const killSwitch = Boolean(data?.killSwitch);
 
+  const totalAgents = cfg.cohorts.reduce((sum, c) => sum + (c.agentCount || 0), 0);
+
   const activeCohortNames =
     data?.cohorts && data.cohorts.length > 0
-      ? data.cohorts.map((c) => c.name)
+      ? data.cohorts.map((c: { name: string }) => c.name)
       : cfg.cohorts.map((c) => c.name);
 
-  const venues = data?.venues ?? FALLBACK_VENUES;
+  const venues: VenueTelemetry[] = data?.venues ?? FALLBACK_VENUES;
+
+  const handleLaunch = () => {
+    setActiveTab("terminal");
+    void startSimulation(cfg);
+  };
+
+  const handleDeployOpponent = (entry: LeaderboardEntry) => {
+    addCohortGroup({
+      name: `[Black-Box] ${entry.strategyName} (@${entry.ownerUsername})`,
+      strategyType: "custom_dsl",
+      customVersionId: entry.versionId,
+      visibility: "blackbox",
+      agentCount: 30,
+      minCapitalRupees: 100_000,
+      maxCapitalRupees: 300_000,
+      params: {},
+    });
+    setActiveTab("setup");
+  };
 
   return (
     <div className="terminal">
@@ -66,51 +102,207 @@ export function App() {
         totalTicks={data?.totalTicks ?? cfg.totalTicks}
       />
 
-      <ControlBar
-        cfg={cfg}
-        isRunning={isRunning}
-        isPaused={isPaused}
-        killSwitch={killSwitch}
-        connected={connected}
-        onUpdateConfig={updateConfig}
-        onLaunch={() => void startSimulation(cfg)}
-        onTogglePause={() => void togglePause(!isPaused)}
-        onStop={() => void stopSimulation()}
-        onToggleKillSwitch={() => void toggleKillSwitch(!killSwitch)}
-      />
+      {!authLoading && !user && (
+        <div className="auth-banner">
+          <span>
+            Sign in with Google in the top bar to save custom AegisScript alphas and test against hidden community bots.
+          </span>
+        </div>
+      )}
 
-      <StrategySocietyBuilder
-        cohorts={cfg.cohorts}
-        strategies={strategies}
-        isRunning={isRunning}
-        onAddCohort={addCohortGroup}
-        onUpdateCohort={updateCohort}
-        onUpdateCohortParam={updateCohortParam}
-        onRemoveCohort={removeCohort}
-      />
+      {/* Workspace Navigation & Quick Playback Bar */}
+      <nav className="workspace-nav">
+        <div className="nav-tabs" role="tablist">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === "terminal"}
+            className={`nav-tab ${activeTab === "terminal" ? "active" : ""}`}
+            onClick={() => setActiveTab("terminal")}
+          >
+            <span className={`nav-dot ${isRunning ? "live" : ""}`} />
+            Live Market Terminal
+          </button>
 
-      <TelemetryKpiStrip data={data} fallbackP0={cfg.p0Rupees} />
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === "setup"}
+            className={`nav-tab ${activeTab === "setup" ? "active" : ""}`}
+            onClick={() => setActiveTab("setup")}
+          >
+            Society &amp; Scenario Setup
+            <span className="nav-pill">
+              {cfg.cohorts.length} cohorts • {totalAgents} agents
+            </span>
+          </button>
 
-      <main className="workspace">
-        <div className="left-col">
-          <PriceAndPnlChart
-            history={history}
-            referenceP0={data?.referenceP0 ?? cfg.p0Rupees}
-            cohortNames={activeCohortNames}
-          />
-          <CohortLedgerTable cohorts={data?.cohorts ?? []} />
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === "ide"}
+            className={`nav-tab nav-tab--ide ${activeTab === "ide" ? "active" : ""}`}
+            disabled={!user}
+            title={
+              !user
+                ? "Sign in with Google to open the AegisScript IDE"
+                : "Write or edit custom AegisScript strategies"
+            }
+            onClick={() => {
+              setEditingStrategyId(undefined);
+              setActiveTab("ide");
+            }}
+          >
+            {"</>"} Alpha Studio IDE
+          </button>
+
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === "leaderboard"}
+            className={`nav-tab ${activeTab === "leaderboard" ? "active" : ""}`}
+            onClick={() => setActiveTab("leaderboard")}
+          >
+            🏆 Alpha Leaderboard
+          </button>
         </div>
 
-        <div className="venues-grid">
-          {venues.map((venue) => (
-            <VenueOrderBookCard
-              key={venue.venueId}
-              venue={venue}
-              onToggleVenue={(venueId, active) => void toggleVenue(venueId, active)}
+        <div className="nav-quick-actions">
+          {!isRunning ? (
+            <button
+              type="button"
+              className="btn primary"
+              disabled={!connected}
+              onClick={handleLaunch}
+            >
+              ▶ Launch Simulation
+            </button>
+          ) : (
+            <>
+              <button
+                type="button"
+                className="btn warn"
+                onClick={() => void togglePause(!isPaused)}
+              >
+                {isPaused ? "▶ Resume" : "❚❚ Pause"}
+              </button>
+              <button
+                type="button"
+                className="btn danger"
+                onClick={() => void stopSimulation()}
+              >
+                ■ Stop
+              </button>
+            </>
+          )}
+          <button
+            type="button"
+            className={`btn outline-danger ${killSwitch ? "active-kill" : ""}`}
+            onClick={() => void toggleKillSwitch(!killSwitch)}
+          >
+            {killSwitch ? "KILL-SWITCH ON" : "KILL-SWITCH"}
+          </button>
+        </div>
+      </nav>
+
+      {/* WORKSPACE 1: LIVE MARKET TERMINAL */}
+      {activeTab === "terminal" && (
+        <>
+          <TelemetryKpiStrip data={data} fallbackP0={cfg.p0Rupees} />
+
+          <main className="workspace">
+            <PriceAndPnlChart
+              history={history}
+              referenceP0={data?.referenceP0 ?? cfg.p0Rupees}
+              cohortNames={activeCohortNames}
             />
-          ))}
+
+            <div className="venues-grid">
+              {venues.map((venue) => (
+                <VenueOrderBookCard
+                  key={venue.venueId}
+                  venue={venue}
+                  onToggleVenue={(venueId, active) => void toggleVenue(venueId, active)}
+                />
+              ))}
+            </div>
+
+            <CohortLedgerTable cohorts={data?.cohorts ?? []} />
+          </main>
+        </>
+      )}
+
+      {/* WORKSPACE 2: SOCIETY & SCENARIO SETUP */}
+      {activeTab === "setup" && (
+        <div className="setup-workspace">
+          <ControlBar
+            cfg={cfg}
+            isRunning={isRunning}
+            isPaused={isPaused}
+            killSwitch={killSwitch}
+            connected={connected}
+            onUpdateConfig={updateConfig}
+            onLaunch={handleLaunch}
+            onTogglePause={() => void togglePause(!isPaused)}
+            onStop={() => void stopSimulation()}
+            onToggleKillSwitch={() => void toggleKillSwitch(!killSwitch)}
+          />
+
+          <StrategySocietyBuilder
+            cohorts={cfg.cohorts}
+            catalog={catalog}
+            isRunning={isRunning}
+            onOpenAlphaStudio={(stratId) => {
+              setEditingStrategyId(stratId);
+              setActiveTab("ide");
+            }}
+            onAddCohort={() => addCohortGroup()}
+            onSelectStrategy={selectCohortStrategy}
+            onUpdateCohort={updateCohort}
+            onUpdateCohortParam={updateCohortParam}
+            onRemoveCohort={removeCohort}
+          />
         </div>
-      </main>
+      )}
+
+      {/* WORKSPACE 3: INLINE ALPHA STUDIO IDE */}
+      {activeTab === "ide" && (
+        <AlphaStudio
+          inline
+          existingStrategies={catalog.mine}
+          editingStrategyId={editingStrategyId}
+          onClose={() => setActiveTab("setup")}
+          onSaved={(saved, addToSociety) => {
+            void refreshCatalog();
+            if (addToSociety && saved.versionId) {
+              const params: Record<string, { min: number; max: number }> = {};
+              for (const p of saved.schema) {
+                params[p.key] = { min: p.defaultMin, max: p.defaultMax };
+              }
+              addCohortGroup({
+                name: `${saved.name} (Custom)`,
+                strategyType: "custom_dsl",
+                customVersionId: saved.versionId,
+                visibility: "own",
+                agentCount: 30,
+                minCapitalRupees: 100_000,
+                maxCapitalRupees: 300_000,
+                params,
+              });
+              setActiveTab("setup");
+            }
+          }}
+        />
+      )}
+
+      {/* WORKSPACE 4: ALPHA LEADERBOARD */}
+      {activeTab === "leaderboard" && (
+        <LeaderboardWorkspace
+          myStrategies={catalog.mine}
+          onRefreshCatalog={refreshCatalog}
+          onDeployOpponent={handleDeployOpponent}
+        />
+      )}
     </div>
   );
 }
