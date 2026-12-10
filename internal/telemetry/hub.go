@@ -4,16 +4,19 @@ import (
 	"bufio"
 	"context"
 	"crypto/sha1"
+	"crypto/subtle"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"math"
 	"net"
 	"net/http"
 	"os"
+	"os/exec"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -153,12 +156,13 @@ func (c *wsClient) enqueue(frame []byte) {
 }
 
 type Hub struct {
-	book          *orderbook.ConsolidatedBook
-	risk          *router.RiskEngine
-	store         *store.PostgresStore
-	devAuthBypass bool
-	paused        atomic.Bool
-	running       atomic.Bool
+	book               *orderbook.ConsolidatedBook
+	risk               *router.RiskEngine
+	store              *store.PostgresStore
+	devAuthBypass      bool
+	paused             atomic.Bool
+	running            atomic.Bool
+	leaderboardRunning atomic.Bool
 
 	mu      sync.RWMutex
 	clients map[*wsClient]struct{}
@@ -343,6 +347,7 @@ func (h *Hub) StartServer(addr string, stopCh <-chan struct{}, registerExtra Rou
 	mux.HandleFunc("/api/control/resume", h.handleResume)
 	mux.HandleFunc("/api/control/kill-switch", h.handleKillSwitch)
 	mux.HandleFunc("/api/control/venue", h.handleVenueToggle)
+	mux.HandleFunc("/api/admin/leaderboard/publish", h.handleLeaderboardPublish)
 
 	if registerExtra != nil {
 		registerExtra(mux, h.withCORS)
@@ -369,6 +374,70 @@ func (h *Hub) StartServer(addr string, stopCh <-chan struct{}, registerExtra Rou
 	}()
 
 	return srv
+}
+
+func (h *Hub) handleLeaderboardPublish(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	secret := os.Getenv("ADMIN_CRON_SECRET")
+	authHeader := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+	if secret == "" || subtle.ConstantTimeCompare([]byte(authHeader), []byte(secret)) != 1 {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+
+	var req struct {
+		Date string `json:"date"`
+	}
+	if r.Body != nil {
+		_ = json.NewDecoder(r.Body).Decode(&req)
+	}
+
+	dateStr := strings.TrimSpace(req.Date)
+	if dateStr == "" {
+		dateStr = strings.TrimSpace(r.URL.Query().Get("date"))
+	}
+	if dateStr == "" {
+		dateStr = time.Now().UTC().Format("2006-01-02")
+	} else if _, err := time.Parse("2006-01-02", dateStr); err != nil {
+		http.Error(w, "invalid date format, expected YYYY-MM-DD", http.StatusBadRequest)
+		return
+	}
+
+	if !h.leaderboardRunning.CompareAndSwap(false, true) {
+		http.Error(w, "leaderboard worker already running", http.StatusConflict)
+		return
+	}
+
+	go func(targetDate string) {
+		defer h.leaderboardRunning.Store(false)
+		log.Printf("[leaderboard-worker] starting batch for date=%s", targetDate)
+
+		var cmd *exec.Cmd
+		if _, err := os.Stat("/app/bin/leaderboard-worker"); err == nil {
+			cmd = exec.Command("/app/bin/leaderboard-worker", "--date", targetDate)
+		} else {
+			cmd = exec.Command("go", "run", "./cmd/leaderboard-worker", "--date", targetDate)
+		}
+		cmd.Env = os.Environ()
+
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			log.Printf("[leaderboard-worker] date=%s failed: %v\n%s", targetDate, err, string(out))
+			return
+		}
+		log.Printf("[leaderboard-worker] date=%s completed:\n%s", targetDate, string(out))
+	}(dateStr)
+
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusAccepted)
+	_ = json.NewEncoder(w).Encode(map[string]string{
+		"status": "started",
+		"date":   dateStr,
+	})
 }
 
 func (h *Hub) handleHealth(w http.ResponseWriter, r *http.Request) {

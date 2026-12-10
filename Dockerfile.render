@@ -16,7 +16,7 @@ COPY go.mod go.sum ./
 RUN go mod download
 COPY . .
 RUN CGO_ENABLED=0 GOOS=linux go build -ldflags="-s -w" -o /out/abms-sim ./cmd/abms-sim && \
-    CGO_ENABLED=0 GOOS=linux go build -ldflags="-s -w" -o /out/leaderboard-worker ./cmd/leaderboard-worker
+    CCGO_ENABLED=0 GOOS=linux go build -o /app/bin/leaderboard-worker ./cmd/leaderboard-worker
 
 # Stage 3: Minimal Runtime (fits inside Render's 512 MB RAM ceiling)
 FROM debian:bookworm-slim

@@ -114,7 +114,7 @@ export function TopBar({
     <header className="topbar">
       <div className="brand">
         <span className="brand-mark">ClashBook</span>
-        <span className="brand-sub">MULTI-VENUE EXECUTION &amp; ALPHA LAB</span>
+        <span className="brand-sub">Agentic Mini Market Simulation</span>
       </div>
 
       <div className="topbar-right">

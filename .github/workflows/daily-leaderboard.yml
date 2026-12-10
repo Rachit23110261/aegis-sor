@@ -1,0 +1,47 @@
+name: Daily Leaderboard Batch
+
+on:
+  schedule:
+    # Runs daily at 18:30 UTC (00:00 IST)
+    - cron: "30 18 * * *"
+  workflow_dispatch:
+    inputs:
+      date:
+        description: "Target batch date (YYYY-MM-DD, leave blank for today UTC)"
+        required: false
+        default: ""
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Wake Render API container
+        run: |
+          for i in $(seq 1 18); do
+            code=$(curl -s -o /dev/null -w "%{http_code}" "https://clashbook-api.onrender.com/api/health" || true)
+            if [ "$code" = "200" ]; then
+              echo "clashbook-api is awake"
+              exit 0
+            fi
+            echo "Waiting for cold start (attempt $i/18, status=$code)..."
+            sleep 5
+          done
+          echo "Backend did not wake in time"
+          exit 1
+
+      - name: Trigger leaderboard-worker batch
+        env:
+          ADMIN_CRON_SECRET: ${{ secrets.ADMIN_CRON_SECRET }}
+          INPUT_DATE: ${{ github.event.inputs.date }}
+        run: |
+          if [ -n "$INPUT_DATE" ]; then
+            BODY="{\"date\":\"$INPUT_DATE\"}"
+          else
+            BODY="{}"
+          fi
+
+          curl -f -s -S -X POST \
+            -H "Authorization: Bearer $ADMIN_CRON_SECRET" \
+            -H "Content-Type: application/json" \
+            -d "$BODY" \
+            "https://clashbook-api.onrender.com/api/admin/leaderboard/publish"
