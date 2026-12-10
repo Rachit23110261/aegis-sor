@@ -1,0 +1,50 @@
+# Stage 1: Build C++20 Matching Engine
+FROM debian:bookworm-slim AS cpp-builder
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    g++ ca-certificates && rm -rf /var/lib/apt/lists/*
+WORKDIR /src
+COPY cpp-engine/ ./cpp-engine/
+RUN mkdir -p /out && \
+    g++ -std=c++20 -O2 -pthread cpp-engine/*.cpp -o /out/matching_engine
+
+# Stage 2: Build Go Orchestrator & Leaderboard Worker
+# Stage 2: Build Go Orchestrator & Leaderboard Worker
+FROM golang:1.27-bookworm AS go-builder
+ENV GOTOOLCHAIN=auto
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN go mod download
+COPY . .
+RUN CGO_ENABLED=0 GOOS=linux go build -ldflags="-s -w" -o /out/abms-sim ./cmd/abms-sim && \
+    CGO_ENABLED=0 GOOS=linux go build -ldflags="-s -w" -o /out/leaderboard-worker ./cmd/leaderboard-worker
+
+# Stage 3: Minimal Runtime (fits inside Render's 512 MB RAM ceiling)
+FROM debian:bookworm-slim
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates libstdc++6 && rm -rf /var/lib/apt/lists/*
+WORKDIR /app
+
+COPY --from=cpp-builder /out/matching_engine /app/bin/matching_engine
+COPY --from=go-builder /out/abms-sim /app/bin/abms-sim
+COPY --from=go-builder /out/leaderboard-worker /app/bin/leaderboard-worker
+
+RUN cat <<'EOF' > /app/entrypoint.sh
+#!/bin/sh
+set -e
+/app/bin/matching_engine 1 9101 &
+/app/bin/matching_engine 2 9102 &
+/app/bin/matching_engine 3 9103 &
+sleep 0.5
+exec /app/bin/abms-sim \
+  -http ":${PORT:-8080}" \
+  -v1 "127.0.0.1:9101" \
+  -v2 "127.0.0.1:9102" \
+  -v3 "127.0.0.1:9103"
+EOF
+RUN chmod +x /app/entrypoint.sh
+
+ENV GOMEMLIMIT=220MiB \
+    PORT=8080
+
+EXPOSE 8080
+CMD ["/app/entrypoint.sh"]

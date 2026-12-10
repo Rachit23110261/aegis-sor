@@ -5,10 +5,10 @@ import { ControlBar } from "./components/ControlBar";
 import {
   LeaderboardWorkspace,
   type LeaderboardEntry,
-} from "./components/LeaderBoardWorkSpace";
+} from "./components/LeaderBoardWorkspace";
+import { MarketStateBar } from "./components/MarketStateBar";
 import { PriceAndPnlChart } from "./components/PriceAndPnlChart";
 import { StrategySocietyBuilder } from "./components/StrategySocietyBuilder";
-import { TelemetryKpiStrip } from "./components/TelemetryKpiStrip";
 import { TopBar } from "./components/TopBar";
 import {
   VenueOrderBookCard,
@@ -105,7 +105,7 @@ export function App() {
       {!authLoading && !user && (
         <div className="auth-banner">
           <span>
-            Sign in with Google in the top bar to save custom AegisScript alphas and test against hidden community bots.
+            Sign in with Google in the top bar to save custom ClashScript alphas and test against hidden community bots.
           </span>
         </div>
       )}
@@ -131,7 +131,7 @@ export function App() {
             className={`nav-tab ${activeTab === "setup" ? "active" : ""}`}
             onClick={() => setActiveTab("setup")}
           >
-            Society &amp; Scenario Setup
+            Market & Agents Setup
             <span className="nav-pill">
               {cfg.cohorts.length} cohorts • {totalAgents} agents
             </span>
@@ -145,8 +145,8 @@ export function App() {
             disabled={!user}
             title={
               !user
-                ? "Sign in with Google to open the AegisScript IDE"
-                : "Write or edit custom AegisScript strategies"
+                ? "Sign in with Google to open the ClashScript IDE"
+                : "Write or edit custom ClashScript strategies"
             }
             onClick={() => {
               setEditingStrategyId(undefined);
@@ -208,7 +208,10 @@ export function App() {
       {/* WORKSPACE 1: LIVE MARKET TERMINAL */}
       {activeTab === "terminal" && (
         <>
-          <TelemetryKpiStrip data={data} fallbackP0={cfg.p0Rupees} />
+          <MarketStateBar
+            marketState={data?.marketState}
+            defaultP0Rupees ={data?.referenceP0 ?? cfg.p0Rupees}
+          />
 
           <main className="workspace">
             <PriceAndPnlChart
@@ -232,7 +235,7 @@ export function App() {
         </>
       )}
 
-      {/* WORKSPACE 2: SOCIETY & SCENARIO SETUP */}
+      {/* WORKSPACE 2:  */}
       {activeTab === "setup" && (
         <div className="setup-workspace">
           <ControlBar

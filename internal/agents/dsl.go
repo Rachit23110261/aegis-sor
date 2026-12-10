@@ -7,6 +7,7 @@ import (
 	"math/rand/v2"
 	"sort"
 	"strings"
+	"sync"
 
 	"github.com/Rachit23110261/aegis-sor.git/internal/protocol"
 	"go.starlark.net/starlark"
@@ -52,6 +53,14 @@ type CustomStrategyDefinition struct {
 	ParamSchema         []DSLParamBound
 	IsLiquidityProvider bool
 }
+type CompiledCustomStrategy struct {
+	Definition CustomStrategyDefinition
+	Program    *starlark.Program
+	MaxWindow  int
+
+	faultMu   sync.Mutex
+	lastFault error
+}
 
 // ============================================================================
 // Per-Agent Rolling Ring Buffer (SMA, EMA, StdDev, ZScore, BookImbalance)
@@ -64,6 +73,37 @@ type AgentRingBuffer struct {
 
 	mid []float64
 	imb []float64
+}
+
+// Add "sync" to imports
+
+func (c *CompiledCustomStrategy) RecordFault(err error) {
+	if c == nil || err == nil {
+		return
+	}
+	c.faultMu.Lock()
+	if c.lastFault == nil {
+		c.lastFault = err
+	}
+	c.faultMu.Unlock()
+}
+
+func (c *CompiledCustomStrategy) LastFault() error {
+	if c == nil {
+		return nil
+	}
+	c.faultMu.Lock()
+	defer c.faultMu.Unlock()
+	return c.lastFault
+}
+
+func (c *CompiledCustomStrategy) ClearFault() {
+	if c == nil {
+		return
+	}
+	c.faultMu.Lock()
+	c.lastFault = nil
+	c.faultMu.Unlock()
 }
 
 func NewAgentRingBuffer(capacity int) *AgentRingBuffer {
@@ -364,13 +404,6 @@ func buildPredeclared(paramFn *starlark.Builtin, windowSink *int) starlark.Strin
 // Compilation & Parameter Discovery
 // ============================================================================
 
-// CompiledCustomStrategy holds immutable precompiled Starlark bytecode shared across all agents in a cohort.
-type CompiledCustomStrategy struct {
-	Definition CustomStrategyDefinition
-	Program    *starlark.Program
-	MaxWindow  int
-}
-
 func extractScriptCode(raw json.RawMessage) (string, error) {
 	if len(raw) == 0 {
 		return "", fmt.Errorf("dsl: empty strategy source")
@@ -625,17 +658,17 @@ type dslTickContext struct {
 	rb          *AgentRingBuffer
 	venueCursor uint8
 	intents     []OrderIntent
-
-	tick      uint64
-	midPaise  int64
-	mid       float64
-	bestBid   float64
-	bestAsk   float64
-	spread    float64
-	spreadBps float64
-	refP0     float64
-	imbalance float64
-	numVenues uint8
+	meter       *TickGasMeter
+	tick        uint64
+	midPaise    int64
+	mid         float64
+	bestBid     float64
+	bestAsk     float64
+	spread      float64
+	spreadBps   float64
+	refP0       float64
+	imbalance   float64
+	numVenues   uint8
 
 	inventory int64
 	cash      float64
@@ -806,6 +839,7 @@ func (c *dslTickContext) makeLimitBuiltin(name string, side uint8) *starlark.Bui
 			return nil, err
 		}
 		if qtyF >= 1 {
+			c.meter.ChargeOrder()
 			c.emitRouted(side, protocol.OrderLimit, c.clampLimitPrice(offsetBps), uint64(math.Round(qtyF)), routing)
 		}
 		return starlark.None, nil
@@ -834,6 +868,7 @@ func (c *dslTickContext) makeMarketBuiltin(name string, side uint8) *starlark.Bu
 			slipBps = -slipBps
 		}
 		if qtyF >= 1 {
+			c.meter.ChargeOrder()
 			c.emitRouted(side, protocol.OrderMarket, c.clampLimitPrice(slipBps), uint64(math.Round(qtyF)), "SOR")
 		}
 		return starlark.None, nil
@@ -860,6 +895,8 @@ func (c *dslTickContext) makeQuoteBothBuiltin() *starlark.Builtin {
 			return nil, err
 		}
 		if qtyF >= 1 {
+			c.meter.ChargeOrder()
+			c.meter.ChargeOrder()
 			q := uint64(math.Round(qtyF))
 			c.emitRouted(protocol.SideBuy, protocol.OrderLimit, c.clampLimitPrice(-hs), q, routing)
 			c.emitRouted(protocol.SideSell, protocol.OrderLimit, c.clampLimitPrice(+hs), q, routing)
@@ -1006,14 +1043,34 @@ func (s *CustomDSLStrategy) OnTick(b *Broker, snap MarketSnapshot) []OrderIntent
 	s.ctx.randVal = s.rng.Float64()
 
 	s.thread.SetMaxExecutionSteps(maxTickExecutionSteps)
-	if _, err := starlark.Call(s.thread, s.onTickFn, starlark.Tuple{s.ctx}, nil); err != nil {
-		return nil
-	}
+	intents, sandboxErr := RunSandboxedTick(
+		maxTickExecutionSteps,
+		maxDSLIntentsPerTick,
+		func(meter *TickGasMeter) []OrderIntent {
+			s.ctx.meter = meter
+			defer func() { s.ctx.meter = nil }()
 
-	if len(s.ctx.intents) == 0 {
+			s.thread.SetMaxExecutionSteps(maxTickExecutionSteps)
+			if _, err := starlark.Call(s.thread, s.onTickFn, starlark.Tuple{s.ctx}, nil); err != nil {
+				if strings.Contains(err.Error(), "too many steps") {
+					s.compiled.RecordFault(fmt.Errorf("%w: %v", ErrGasLimitExceeded, err))
+				} else {
+					s.compiled.RecordFault(fmt.Errorf("aegis-script runtime error at tick %d: %w", snap.TickNum, err))
+				}
+				return nil
+			}
+
+			if len(s.ctx.intents) == 0 {
+				return nil
+			}
+			out := make([]OrderIntent, len(s.ctx.intents))
+			copy(out, s.ctx.intents)
+			return out
+		},
+	)
+	if sandboxErr != nil {
+		s.compiled.RecordFault(fmt.Errorf("tick %d sandbox violation: %w", snap.TickNum, sandboxErr))
 		return nil
 	}
-	out := make([]OrderIntent, len(s.ctx.intents))
-	copy(out, s.ctx.intents)
-	return out
+	return intents
 }

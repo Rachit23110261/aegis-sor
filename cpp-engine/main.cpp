@@ -12,6 +12,7 @@
 #else
   #include <arpa/inet.h>
   #include <netinet/in.h>
+  #include <sys/select.h>
   #include <sys/socket.h>
   #include <sys/time.h>
   #include <unistd.h>
@@ -36,6 +37,7 @@ constexpr uint8_t MSG_NEW_ORDER       = 0;
 constexpr uint8_t MSG_CANCEL_ORDER    = 1;
 constexpr uint8_t MSG_INIT_SESSION    = 2;
 constexpr uint8_t MSG_DESTROY_SESSION = 3;
+constexpr uint8_t MSG_TICK_BARRIER    = 4;
 
 constexpr uint8_t SIDE_BID = 0;
 constexpr uint8_t SIDE_ASK = 1;
@@ -56,6 +58,7 @@ constexpr uint8_t EXEC_PARTIAL  = 1;
 constexpr uint8_t EXEC_FILLED   = 2;
 constexpr uint8_t EXEC_CANCELED = 3;
 constexpr uint8_t EXEC_REJECTED = 4;
+constexpr uint8_t EXEC_TICK_ACK = 5;
 
 constexpr int64_t kSessionIdleTimeoutNs = 60'000'000'000LL; // 60 seconds
 
@@ -136,7 +139,7 @@ class SessionPublisher {
 public:
     SessionPublisher(socket_t sock, uint8_t venue_id, uint64_t session_id,
                      const sockaddr_in& client_ip, uint16_t tick_port, uint16_t exec_port)
-        : sock_(sock), venue_id_(venue_id), session_id_(session_id), seq_(0) {
+        : sock_(sock), venue_id_(venue_id), session_id_(session_id), tick_seq_(0), exec_seq_(0) {
         tick_addr_ = client_ip;
         tick_addr_.sin_port = htons(tick_port);
 
@@ -152,7 +155,7 @@ public:
         t.side         = side;
         t.msg_type     = msg_type;
         t.action       = action;
-        t.seq_num      = ++seq_;
+        t.seq_num      = ++tick_seq_;
         t.price        = price;
         t.qty          = qty;
         t.timestamp_ns = now_ns32();
@@ -167,6 +170,8 @@ public:
 
     void publish_exec(uint8_t status, uint8_t side, uint32_t broker_id,
                       uint64_t order_id, int64_t last_price, uint64_t last_qty) {
+        ++exec_seq_;
+
         ExecReport er{};
         er.session_id = session_id_;
         er.venue_id   = venue_id_;
@@ -181,11 +186,29 @@ public:
                reinterpret_cast<const sockaddr*>(&exec_addr_), sizeof(exec_addr_));
     }
 
+    // Sends lock-step tick barrier confirmation carrying exact session sequence watermarks
+    // for both Tick (last_qty) and ExecReport (last_price) UDP channels.
+    void publish_tick_ack(uint64_t tick_num) {
+        ExecReport ack{};
+        ack.session_id = session_id_;
+        ack.venue_id   = venue_id_;
+        ack.status     = EXEC_TICK_ACK;
+        ack.side       = SIDE_BID;
+        ack.broker_id  = 0;
+        ack.order_id   = tick_num;
+        ack.last_price = static_cast<int64_t>(exec_seq_);
+        ack.last_qty   = tick_seq_;
+
+        sendto(sock_, reinterpret_cast<const char*>(&ack), sizeof(ExecReport), 0,
+               reinterpret_cast<const sockaddr*>(&exec_addr_), sizeof(exec_addr_));
+    }
+
 private:
     socket_t    sock_;
     uint8_t     venue_id_;
     uint64_t    session_id_;
-    uint64_t    seq_;
+    uint64_t    tick_seq_;
+    uint64_t    exec_seq_;
     sockaddr_in tick_addr_{};
     sockaddr_in exec_addr_{};
 };
@@ -193,19 +216,26 @@ private:
 class MatchingEngine {
 public:
     explicit MatchingEngine(std::unique_ptr<SessionPublisher> pub)
-        : pub_(std::move(pub)), last_activity_ns_(now_ns()) {}
+        : pub_(std::move(pub)), last_activity_ns_(now_ns()), orders_processed_(0) {}
 
-    int64_t last_activity_ns() const { return last_activity_ns_; }
+    int64_t  last_activity_ns() const { return last_activity_ns_; }
+    uint64_t orders_processed() const { return orders_processed_; }
 
     void process(const OrderMsg& msg, int64_t ts_ns) {
         last_activity_ns_ = ts_ns;
 
         if (msg.msg_type == MSG_CANCEL_ORDER) {
+            ++orders_processed_;
             cancel_order(msg.broker_id, msg.order_id);
             return;
         }
-        if (msg.msg_type != MSG_NEW_ORDER ||
-            msg.qty == 0 ||
+        if (msg.msg_type != MSG_NEW_ORDER) {
+            pub_->publish_exec(EXEC_REJECTED, msg.side, msg.broker_id, msg.order_id, msg.price, 0);
+            return;
+        }
+
+        ++orders_processed_;
+        if (msg.qty == 0 ||
             msg.price <= 0 ||
             msg.side > SIDE_ASK ||
             msg.order_type > ORDER_IOC) {
@@ -217,6 +247,11 @@ public:
         } else {
             match_sell(msg);
         }
+    }
+
+    void acknowledge_tick_barrier(uint64_t tick_num, int64_t ts_ns) {
+        last_activity_ns_ = ts_ns;
+        pub_->publish_tick_ack(tick_num);
     }
 
     void publish_heartbeat() {
@@ -244,7 +279,8 @@ public:
 
 private:
     std::unique_ptr<SessionPublisher> pub_;
-    int64_t last_activity_ns_;
+    int64_t  last_activity_ns_;
+    uint64_t orders_processed_;
     std::map<int64_t, PriceLevel, std::greater<int64_t>> bids_;
     std::map<int64_t, PriceLevel, std::less<int64_t>>    asks_;
     std::unordered_map<uint64_t, OrderLocator>           order_index_;
@@ -382,7 +418,7 @@ private:
 
         OrderLocator loc = idx_it->second;
         if (broker_id != 0 && loc.it->broker_id != broker_id) {
-            return; // Reject unauthorized cancel attempts from a different broker
+            return;
         }
         uint32_t owner_broker_id = loc.it->broker_id;
         uint64_t canceled_qty    = loc.it->qty;
@@ -412,6 +448,74 @@ private:
     }
 };
 
+static void dispatch_order_msg(
+    socket_t sock,
+    uint8_t venue_id,
+    const OrderMsg& msg,
+    const sockaddr_in& sender_addr,
+    int64_t t_now,
+    std::unordered_map<uint64_t, MatchingEngine>& sessions
+) {
+    if (msg.msg_type == MSG_INIT_SESSION) {
+        uint16_t tick_port = static_cast<uint16_t>(msg.price);
+        uint16_t exec_port = static_cast<uint16_t>(msg.qty);
+        auto pub = std::make_unique<SessionPublisher>(
+            sock, venue_id, msg.session_id, sender_addr, tick_port, exec_port);
+        sessions.insert_or_assign(msg.session_id, MatchingEngine(std::move(pub)));
+        std::cout << "[Venue " << static_cast<int>(venue_id)
+                  << "] Initialized SessionID=" << msg.session_id
+                  << " (tickPort=" << tick_port << ", execPort=" << exec_port << ")\n";
+        return;
+    }
+
+    if (msg.msg_type == MSG_DESTROY_SESSION) {
+        sessions.erase(msg.session_id);
+        std::cout << "[Venue " << static_cast<int>(venue_id)
+                  << "] Destroyed SessionID=" << msg.session_id << "\n";
+        return;
+    }
+
+    auto it = sessions.find(msg.session_id);
+    if (it == sessions.end()) {
+        return;
+    }
+
+    if (msg.msg_type == MSG_TICK_BARRIER) {
+        // msg.order_id carries tick_num; msg.qty carries cumulative expected_orders for this session
+        const uint64_t tick_num = msg.order_id;
+        const uint64_t expected_orders = msg.qty;
+        const int64_t  deadline_ns = t_now + 5'000'000LL; // 5ms bounded drain
+
+        while (it->second.orders_processed() < expected_orders && now_ns() < deadline_ns) {
+            fd_set rfds;
+            FD_ZERO(&rfds);
+            FD_SET(sock, &rfds);
+            timeval tv{0, 100}; // 100us poll
+            int ready = select(static_cast<int>(sock) + 1, &rfds, nullptr, nullptr, &tv);
+            if (ready <= 0) {
+                continue;
+            }
+            alignas(64) char drain_buf[64];
+            sockaddr_in drain_sender{};
+            socklen_t drain_len = sizeof(drain_sender);
+            int dn = recvfrom(sock, drain_buf, sizeof(drain_buf), 0,
+                              reinterpret_cast<sockaddr*>(&drain_sender), &drain_len);
+            if (dn == static_cast<int>(sizeof(OrderMsg))) {
+                OrderMsg next_msg{};
+                std::memcpy(&next_msg, drain_buf, sizeof(OrderMsg));
+                if (next_msg.msg_type != MSG_TICK_BARRIER) {
+                    dispatch_order_msg(sock, venue_id, next_msg, drain_sender, now_ns(), sessions);
+                }
+            }
+        }
+
+        it->second.acknowledge_tick_barrier(tick_num, now_ns());
+        return;
+    }
+
+    it->second.process(msg, t_now);
+}
+
 int main(int argc, char* argv[]) {
     uint8_t  venue_id   = (argc > 1) ? static_cast<uint8_t>(std::atoi(argv[1])) : 1;
     uint16_t order_port = (argc > 2) ? static_cast<uint16_t>(std::atoi(argv[2])) : 9101;
@@ -434,7 +538,6 @@ int main(int argc, char* argv[]) {
     }
 
 #ifdef _WIN32
-    // Prevent ICMP Port Unreachable from dead client ports from failing subsequent recvfrom calls
     BOOL new_behavior = FALSE;
     DWORD bytes_returned = 0;
     WSAIoctl(sock, SIO_UDP_CONNRESET, &new_behavior, sizeof(new_behavior),
@@ -487,26 +590,7 @@ int main(int argc, char* argv[]) {
         if (n == static_cast<int>(sizeof(OrderMsg))) {
             OrderMsg msg{};
             std::memcpy(&msg, recv_buf, sizeof(OrderMsg));
-
-            if (msg.msg_type == MSG_INIT_SESSION) {
-                uint16_t tick_port = static_cast<uint16_t>(msg.price);
-                uint16_t exec_port = static_cast<uint16_t>(msg.qty);
-                auto pub = std::make_unique<SessionPublisher>(
-                    sock, venue_id, msg.session_id, sender_addr, tick_port, exec_port);
-                sessions.insert_or_assign(msg.session_id, MatchingEngine(std::move(pub)));
-                std::cout << "[Venue " << static_cast<int>(venue_id)
-                          << "] Initialized SessionID=" << msg.session_id
-                          << " (tickPort=" << tick_port << ", execPort=" << exec_port << ")\n";
-            } else if (msg.msg_type == MSG_DESTROY_SESSION) {
-                sessions.erase(msg.session_id);
-                std::cout << "[Venue " << static_cast<int>(venue_id)
-                          << "] Destroyed SessionID=" << msg.session_id << "\n";
-            } else {
-                auto it = sessions.find(msg.session_id);
-                if (it != sessions.end()) {
-                    it->second.process(msg, t_now);
-                }
-            }
+            dispatch_order_msg(sock, venue_id, msg, sender_addr, t_now, sessions);
         }
 
         if (t_now - last_snap_ns >= 250'000'000) {

@@ -16,6 +16,7 @@ const (
 	MsgCancelOrder    uint8 = 1
 	MsgInitSession    uint8 = 2
 	MsgDestroySession uint8 = 3
+	MsgTickBarrier    uint8 = 5
 
 	// OrderMsg.Side & Tick.Side (0 = Bid/Buy, 1 = Ask/Sell)
 	SideBid  uint8 = 0
@@ -44,6 +45,7 @@ const (
 	ExecFilled   uint8 = 2
 	ExecCanceled uint8 = 3
 	ExecRejected uint8 = 4
+	ExecTickAck  uint8 = 5
 )
 
 var (
@@ -225,6 +227,7 @@ type ExecReport struct {
 	OrderID   uint64
 	LastPrice int64
 	LastQty   uint64
+	SeqNum    uint64
 }
 
 func (e ExecReport) Encode(buf []byte) error {

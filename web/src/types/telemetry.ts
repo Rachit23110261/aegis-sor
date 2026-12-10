@@ -1,7 +1,10 @@
+import type { MarketStatePayload } from "../components/MarketStateBar";
+
 export interface DepthLevel {
   price: number; // in paise
   qty: number;
 }
+
 
 export interface VenueBookSnapshot {
   venueId: number;
@@ -85,6 +88,7 @@ export interface TickTelemetry {
   riskRejected: number;
   venues: VenueBookSnapshot[];
   cohorts: CohortMetrics[];
+  marketState?: MarketStatePayload;
 }
 
 export interface PricePoint {

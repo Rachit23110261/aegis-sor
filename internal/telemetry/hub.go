@@ -13,6 +13,7 @@ import (
 	"math"
 	"net"
 	"net/http"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -60,6 +61,7 @@ type TickTelemetry struct {
 	RiskRejects uint64                        `json:"riskRejected"`
 	Venues      []orderbook.VenueBookSnapshot `json:"venues"`
 	Cohorts     []CohortMetrics               `json:"cohorts"`
+	MarketState any                           `json:"marketState,omitempty"`
 }
 
 type SimConfig struct {
@@ -332,14 +334,15 @@ type RouteRegistrar func(mux *http.ServeMux, wrap func(http.HandlerFunc) http.Ha
 // StartServer starts the HTTP + WebSocket server on addr (e.g., ":8080") in a background goroutine.
 func (h *Hub) StartServer(addr string, stopCh <-chan struct{}, registerExtra RouteRegistrar) *http.Server {
 	mux := http.NewServeMux()
+	mux.HandleFunc("/api/health", h.handleHealth)
 	mux.HandleFunc("/ws", h.handleWS)
-	mux.HandleFunc("/api/state", h.withCORS(h.handleGetState))
-	mux.HandleFunc("/api/control/start", h.withCORS(h.handleStart))
-	mux.HandleFunc("/api/control/stop", h.withCORS(h.handleStop))
-	mux.HandleFunc("/api/control/pause", h.withCORS(h.handlePause))
-	mux.HandleFunc("/api/control/resume", h.withCORS(h.handleResume))
-	mux.HandleFunc("/api/control/kill-switch", h.withCORS(h.handleKillSwitch))
-	mux.HandleFunc("/api/control/venue", h.withCORS(h.handleVenueToggle))
+	mux.HandleFunc("/api/state", h.handleGetState)
+	mux.HandleFunc("/api/control/start", h.handleStart)
+	mux.HandleFunc("/api/control/stop", h.handleStop)
+	mux.HandleFunc("/api/control/pause", h.handlePause)
+	mux.HandleFunc("/api/control/resume", h.handleResume)
+	mux.HandleFunc("/api/control/kill-switch", h.handleKillSwitch)
+	mux.HandleFunc("/api/control/venue", h.handleVenueToggle)
 
 	if registerExtra != nil {
 		registerExtra(mux, h.withCORS)
@@ -347,7 +350,7 @@ func (h *Hub) StartServer(addr string, stopCh <-chan struct{}, registerExtra Rou
 
 	srv := &http.Server{
 		Addr:    addr,
-		Handler: mux,
+		Handler: h.withCORSHandler(mux),
 	}
 
 	go func() {
@@ -368,23 +371,51 @@ func (h *Hub) StartServer(addr string, stopCh <-chan struct{}, registerExtra Rou
 	return srv
 }
 
+func (h *Hub) handleHealth(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		w.Header().Set("Allow", "GET, HEAD")
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+	if r.Method == http.MethodGet {
+		_, _ = w.Write([]byte(`{"status":"ok","service":"clashbook-api"}`))
+	}
+}
+
 func (h *Hub) withCORS(next http.HandlerFunc) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
+	return next
+}
+
+func (h *Hub) withCORSHandler(next http.Handler) http.Handler {
+	allowedOrigin := strings.TrimRight(os.Getenv("ALLOWED_ORIGIN"), "/")
+
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		origin := r.Header.Get("Origin")
-		if origin == "http://localhost:5173" || origin == "http://localhost:3000" {
+		isTrusted := origin == "http://localhost:5173" ||
+			origin == "http://localhost:3000" ||
+			origin == "http://127.0.0.1:5173" ||
+			strings.HasSuffix(origin, ".onrender.com") ||
+			(allowedOrigin != "" && origin == allowedOrigin)
+
+		if origin != "" && isTrusted {
 			w.Header().Set("Access-Control-Allow-Origin", origin)
+			w.Header().Set("Vary", "Origin")
 			w.Header().Set("Access-Control-Allow-Credentials", "true")
 		} else {
 			w.Header().Set("Access-Control-Allow-Origin", "*")
 		}
-		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PATCH, DELETE, OPTIONS")
+
+		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
 		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization")
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
-		next(w, r)
-	}
+		next.ServeHTTP(w, r)
+	})
 }
 
 // broadcastLatest patches the latest cached JSON frame with live control states

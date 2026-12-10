@@ -191,6 +191,29 @@ func getStrategyFactory(strategyType string) (StrategyFactory, error) {
 func init() {
 	RegisterStrategy(
 		StrategyDescriptor{
+			Type:  "market_maker",
+			Label: "Market Maker (Liquidity)",
+			Params: []StrategyParamSpec{
+				{Key: "halfSpreadBps", Label: "Half Spread", Unit: "bps", Kind: "float", Step: 0.5, DefaultMin: 2.5, DefaultMax: 18.0},
+				{Key: "invSkewBps", Label: "Inventory Skew", Unit: "bps", Kind: "float", Step: 0.5, DefaultMin: 1.0, DefaultMax: 6.0},
+				{Key: "orderQty", Label: "Quote Qty", Unit: "sh", Kind: "int", Step: 1, DefaultMin: 10, DefaultMax: 60},
+				{Key: "maxInventory", Label: "Max Inventory", Unit: "sh", Kind: "int", Step: 50, DefaultMin: 400, DefaultMax: 1500},
+			},
+		},
+		func(ctx StrategyBuildContext) Strategy {
+			return NewMarketMakerStrategy(MarketMakerParams{
+				HalfSpreadBps: ctx.SampleFloat("halfSpreadBps", 2.5, 18.0),
+				InvSkewBps:    ctx.SampleFloat("invSkewBps", 1.0, 6.0),
+				OrderQty:      ctx.SampleAffordableOrderQty("orderQty", 10, 60),
+				MaxInventory:  int64(max(10, ctx.SampleInt("maxInventory", 400, 1500))),
+				NumVenues:     max(uint8(1), ctx.NumVenues),
+				Seed:          ctx.RNG.Uint64(),
+			})
+		},
+	)
+
+	RegisterStrategy(
+		StrategyDescriptor{
 			Type:  "mean_reversion",
 			Label: "Mean Reversion",
 			Params: []StrategyParamSpec{
@@ -236,16 +259,66 @@ func init() {
 			})
 		},
 	)
+
+	RegisterStrategy(
+		StrategyDescriptor{
+			Type:  "noise_trader",
+			Label: "Noise Flow (Exogenous IOC)",
+			Params: []StrategyParamSpec{
+				{Key: "arrivalBps", Label: "Arrival Prob", Unit: "bps", Kind: "float", Step: 100, DefaultMin: 1000, DefaultMax: 2200},
+				{Key: "orderQty", Label: "Order Qty", Unit: "sh", Kind: "int", Step: 1, DefaultMin: 1, DefaultMax: 6},
+				{Key: "slippageBps", Label: "Max Slippage", Unit: "bps", Kind: "float", Step: 5, DefaultMin: 15, DefaultMax: 35},
+			},
+		},
+		func(ctx StrategyBuildContext) Strategy {
+			arrivalProb := clampFloat(ctx.SampleFloat("arrivalBps", 1000.0, 2200.0)/10_000.0, 0.01, 1.0)
+			return NewNoiseTraderStrategy(NoiseTraderParams{
+				ArrivalProb: arrivalProb,
+				OrderQty:    ctx.SampleAffordableOrderQty("orderQty", 1, 6),
+				SlippageBps: ctx.SampleFloat("slippageBps", 15.0, 35.0),
+				Seed:        ctx.RNG.Uint64(),
+			})
+		},
+	)
 }
 
-// DefaultSocietyCohorts returns the default multi-tier society with tailored parameter ranges.
+// DefaultSocietyCohorts returns a realistic multi-tier society with two-tier liquidity
+// provision, exogenous noise flow, mean reversion, and momentum cohorts.
 func DefaultSocietyCohorts() []CohortSpec {
 	return []CohortSpec{
+		{
+			ID:               "grp-mm-hft",
+			Name:             "HFT Market Makers (5L–10L)",
+			StrategyType:     "market_maker",
+			AgentCount:       12,
+			MinCapitalRupees: 500_000,
+			MaxCapitalRupees: 1_000_000,
+			Params: map[string]ParamRange{
+				"halfSpreadBps": {Min: 2.0, Max: 4.5},
+				"invSkewBps":    {Min: 2.0, Max: 5.0},
+				"orderQty":      {Min: 12, Max: 28},
+				"maxInventory":  {Min: 400, Max: 800},
+			},
+		},
+		{
+			ID:               "grp-mm-deep",
+			Name:             "Deep-Book Liquidity (15L–25L)",
+			StrategyType:     "market_maker",
+			AgentCount:       10,
+			MinCapitalRupees: 1_500_000,
+			MaxCapitalRupees: 2_500_000,
+			Params: map[string]ParamRange{
+				"halfSpreadBps": {Min: 10.0, Max: 26.0},
+				"invSkewBps":    {Min: 1.0, Max: 3.0},
+				"orderQty":      {Min: 45, Max: 110},
+				"maxInventory":  {Min: 1000, Max: 2000},
+			},
+		},
 		{
 			ID:               "grp-1",
 			Name:             "Mean Reversion (1.6K–16K)",
 			StrategyType:     "mean_reversion",
-			AgentCount:       100,
+			AgentCount:       80,
 			MinCapitalRupees: 1_600,
 			MaxCapitalRupees: 16_000,
 			Params: map[string]ParamRange{
@@ -258,7 +331,7 @@ func DefaultSocietyCohorts() []CohortSpec {
 			ID:               "grp-2",
 			Name:             "Momentum (20K–30K)",
 			StrategyType:     "momentum",
-			AgentCount:       80,
+			AgentCount:       70,
 			MinCapitalRupees: 20_000,
 			MaxCapitalRupees: 30_000,
 			Params: map[string]ParamRange{
@@ -273,13 +346,26 @@ func DefaultSocietyCohorts() []CohortSpec {
 			ID:               "grp-3",
 			Name:             "Mean Reversion (16L–20L)",
 			StrategyType:     "mean_reversion",
-			AgentCount:       40,
+			AgentCount:       35,
 			MinCapitalRupees: 1_600_000,
 			MaxCapitalRupees: 2_000_000,
 			Params: map[string]ParamRange{
 				"lookback":     {Min: 20, Max: 90},
 				"deviationBps": {Min: 12, Max: 60},
 				"orderQty":     {Min: 5, Max: 40},
+			},
+		},
+		{
+			ID:               "grp-noise",
+			Name:             "Noise Flow (10K–50K)",
+			StrategyType:     "noise_trader",
+			AgentCount:       25,
+			MinCapitalRupees: 10_000,
+			MaxCapitalRupees: 50_000,
+			Params: map[string]ParamRange{
+				"arrivalBps":  {Min: 1200, Max: 2000},
+				"orderQty":    {Min: 1, Max: 5},
+				"slippageBps": {Min: 15, Max: 30},
 			},
 		},
 	}
@@ -320,6 +406,16 @@ func sampleInt64(rng *rand.Rand, lo, hi int64) int64 {
 		return lo + int64(rng.Uint64())
 	}
 	return lo + int64(rng.Uint64N(span+1))
+}
+
+func clampFloat(v, lo, hi float64) float64 {
+	if v < lo {
+		return lo
+	}
+	if v > hi {
+		return hi
+	}
+	return v
 }
 
 // SpawnSociety instantiates all cohorts in the Strategy Society, uniformly randomizing
@@ -425,7 +521,7 @@ func SpawnSociety(
 				})
 			}
 
-			b := NewBroker(id, label, cashPaise, 0, 0, strat)
+			b := NewBroker(id, label, cashPaise, 0, DefaultShortMarginBp, strat)
 			pop.Brokers = append(pop.Brokers, b)
 			pop.byID[id] = b
 		}

@@ -115,15 +115,7 @@ func (a *AuthHandler) HandleGoogleLogin(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	http.SetCookie(w, &http.Cookie{
-		Name:     sessionCookieName,
-		Value:    sessionToken,
-		Path:     "/",
-		HttpOnly: true,
-		Secure:   a.cfg.SecureCookies,
-		SameSite: http.SameSiteLaxMode,
-		MaxAge:   int(sessionTTL.Seconds()),
-	})
+	setAuthCookie(w, r, sessionCookieName, sessionToken, int(sessionTTL.Seconds()), a.cfg.SecureCookies)
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"user":  user,
@@ -147,13 +139,7 @@ func (a *AuthHandler) HandleLogout(w http.ResponseWriter, r *http.Request) {
 	if token := a.extractToken(r); token != "" {
 		_ = a.store.DeleteSession(r.Context(), token)
 	}
-	http.SetCookie(w, &http.Cookie{
-		Name:     sessionCookieName,
-		Value:    "",
-		Path:     "/",
-		HttpOnly: true,
-		MaxAge:   -1,
-	})
+	setAuthCookie(w, r, sessionCookieName, "", -1, a.cfg.SecureCookies)
 	writeJSON(w, http.StatusOK, map[string]bool{"loggedOut": true})
 }
 

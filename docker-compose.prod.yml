@@ -1,0 +1,85 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    env_file: .env.prod
+    environment:
+      POSTGRES_DB: aegis_sor
+      POSTGRES_USER: aegis_worker
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U aegis_worker -d aegis_sor"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  venues-live:
+    build:
+      context: .
+      dockerfile: Dockerfile.cpp
+    restart: unless-stopped
+    command: ["/bin/sh", "-c", "/app/bin/matching_engine 1 9001 & /app/bin/matching_engine 2 9002 & /app/bin/matching_engine 3 9003 & wait"]
+
+  venues-arena:
+    build:
+      context: .
+      dockerfile: Dockerfile.cpp
+    restart: unless-stopped
+    command: ["/bin/sh", "-c", "/app/bin/matching_engine 1 9201 & /app/bin/matching_engine 2 9202 & /app/bin/matching_engine 3 9203 & wait"]
+
+  aegis-api:
+    build:
+      context: .
+      dockerfile: Dockerfile.go
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      venues-live:
+        condition: service_started
+    env_file: .env.prod
+    environment:
+      DATABASE_URL: postgres://aegis_worker:${POSTGRES_PASSWORD}@postgres:5432/aegis_sor?sslmode=disable
+      V1_ADDR: venues-live:9001
+      V2_ADDR: venues-live:9002
+      V3_ADDR: venues-live:9003
+      PORT: "8080"
+
+  leaderboard-worker:
+    build:
+      context: .
+      dockerfile: Dockerfile.go
+    profiles: ["batch"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      venues-arena:
+        condition: service_started
+    env_file: .env.prod
+    entrypoint: ["/app/bin/leaderboard-worker"]
+    command:
+      - "-db=postgres://aegis_worker:${POSTGRES_PASSWORD}@postgres:5432/aegis_sor?sslmode=disable"
+      - "-v1=venues-arena:9201"
+      - "-v2=venues-arena:9202"
+      - "-v3=venues-arena:9203"
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    depends_on:
+      - aegis-api
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./web/dist:/srv/web:ro
+      - caddy_data:/data
+      - caddy_config:/config
+
+volumes:
+  pgdata:
+  caddy_data:
+  caddy_config:

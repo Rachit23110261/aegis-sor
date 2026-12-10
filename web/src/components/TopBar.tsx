@@ -113,7 +113,7 @@ export function TopBar({
   return (
     <header className="topbar">
       <div className="brand">
-        <span className="brand-mark">AEGIS // SOR</span>
+        <span className="brand-mark">ClashBook</span>
         <span className="brand-sub">MULTI-VENUE EXECUTION &amp; ALPHA LAB</span>
       </div>
 

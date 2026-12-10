@@ -58,6 +58,27 @@ func loadGoogleClientIDFromEnvFiles() string {
 	return ""
 }
 
+func isHTTPSRequest(r *http.Request) bool {
+	return r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
+}
+
+func setAuthCookie(w http.ResponseWriter, r *http.Request, name, value string, maxAge int, forceSecure bool) {
+	secure := forceSecure || isHTTPSRequest(r)
+	sameSite := http.SameSiteLaxMode
+	if secure {
+		sameSite = http.SameSiteNoneMode
+	}
+	http.SetCookie(w, &http.Cookie{
+		Name:     name,
+		Value:    value,
+		Path:     "/",
+		HttpOnly: true,
+		Secure:   secure,
+		SameSite: sameSite,
+		MaxAge:   maxAge,
+	})
+}
+
 func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/api/auth/google", s.handleGoogleAuth)
 	mux.HandleFunc("/api/auth/dev-login", s.handleDevLogin)
@@ -131,23 +152,8 @@ func (s *Server) handleDevLogin(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
-	http.SetCookie(w, &http.Cookie{
-		Name:     "aegis_dev_logged_out",
-		Value:    "",
-		Path:     "/",
-		HttpOnly: true,
-		SameSite: http.SameSiteLaxMode,
-		MaxAge:   -1,
-	})
-	http.SetCookie(w, &http.Cookie{
-		Name:     "aegis_session",
-		Value:    sessionToken,
-		Path:     "/",
-		HttpOnly: true,
-		SameSite: http.SameSiteLaxMode,
-		Secure:   r.TLS != nil,
-		MaxAge:   7 * 24 * 3600,
-	})
+	setAuthCookie(w, r, "aegis_dev_logged_out", "", -1, false)
+	setAuthCookie(w, r, "aegis_session", sessionToken, 7*24*3600, false)
 	writeJSON(w, http.StatusOK, map[string]any{"user": u})
 }
 
@@ -226,23 +232,8 @@ func (s *Server) handleGoogleAuth(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	http.SetCookie(w, &http.Cookie{
-		Name:     "aegis_dev_logged_out",
-		Value:    "",
-		Path:     "/",
-		HttpOnly: true,
-		SameSite: http.SameSiteLaxMode,
-		MaxAge:   -1,
-	})
-	http.SetCookie(w, &http.Cookie{
-		Name:     "aegis_session",
-		Value:    sessionToken,
-		Path:     "/",
-		HttpOnly: true,
-		SameSite: http.SameSiteLaxMode,
-		Secure:   r.TLS != nil,
-		MaxAge:   7 * 24 * 3600,
-	})
+	setAuthCookie(w, r, "aegis_dev_logged_out", "", -1, false)
+	setAuthCookie(w, r, "aegis_session", sessionToken, 7*24*3600, false)
 
 	writeJSON(w, http.StatusOK, map[string]any{"user": user})
 }
@@ -257,23 +248,9 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 			_ = s.store.DeleteSession(r.Context(), c.Value)
 		}
 	}
-	http.SetCookie(w, &http.Cookie{
-		Name:     "aegis_session",
-		Value:    "",
-		Path:     "/",
-		HttpOnly: true,
-		SameSite: http.SameSiteLaxMode,
-		MaxAge:   -1,
-	})
+	setAuthCookie(w, r, "aegis_session", "", -1, false)
 	if s.devAuthBypass {
-		http.SetCookie(w, &http.Cookie{
-			Name:     "aegis_dev_logged_out",
-			Value:    "1",
-			Path:     "/",
-			HttpOnly: true,
-			SameSite: http.SameSiteLaxMode,
-			MaxAge:   7 * 24 * 3600,
-		})
+		setAuthCookie(w, r, "aegis_dev_logged_out", "1", 7*24*3600, false)
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
