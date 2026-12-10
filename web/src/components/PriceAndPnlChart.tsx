@@ -200,17 +200,17 @@ export const PriceAndPnlChart: React.FC<Props> = ({ history, referenceP0, cohort
   const p0Y = yPrice(referenceP0);
 
   const lastFrame = history[history.length - 1] as any;
-  const activeNames =
+  const activeNames: string[] =
     cohortNames.length > 0
       ? cohortNames
       : lastFrame?.cohortPnls
       ? Object.keys(lastFrame.cohortPnls)
       : Array.isArray(lastFrame?.cohorts)
-      ? lastFrame.cohorts.map((c: any) => c.name)
+      ? lastFrame.cohorts.map((c: any) => String(c.name))
       : [];
 
   const allPnlVals = history.flatMap((point) =>
-    activeNames.map((name) => getCohortPnL(point, name))
+    activeNames.map((name: string) => getCohortPnL(point, name))
   );
   allPnlVals.push(0);
 
@@ -315,7 +315,7 @@ export const PriceAndPnlChart: React.FC<Props> = ({ history, referenceP0, cohort
           <span className="dot mid">Mid</span>
           <span className="dot bid">Bid</span>
           <span className="dot p0">P₀ ₹{referenceP0.toFixed(2)}</span>
-          {activeNames.map((name, idx) => {
+          {activeNames.map((name: string, idx: number) => {
             const latestPnl = getCohortPnL(lastFrame, name);
             return (
               <span key={name} style={{ color: COHORT_COLORS[idx % COHORT_COLORS.length] }}>
@@ -458,7 +458,7 @@ export const PriceAndPnlChart: React.FC<Props> = ({ history, referenceP0, cohort
               stroke="#334155"
               strokeDasharray="4 4"
             />
-            {activeNames.map((name, idx) => {
+            {activeNames.map((name: string, idx: number) => {
               const color = COHORT_COLORS[idx % COHORT_COLORS.length];
               const pts = history
                 .map((p, i) => `${xAt(i).toFixed(1)},${yPnl(getCohortPnL(p, name)).toFixed(1)}`)
@@ -511,7 +511,7 @@ export const PriceAndPnlChart: React.FC<Props> = ({ history, referenceP0, cohort
                   <text x={10} y={50} fill="#94a3b8" fontSize="10">
                     Bid ₹{hoverSample.bid.toFixed(2)} / Ask ₹{hoverSample.ask.toFixed(2)}
                   </text>
-                  {activeNames.map((name, idx) => {
+                  {activeNames.map((name: string, idx: number) => {
                     const pnl = getCohortPnL(hoverFrame, name);
                     const color = COHORT_COLORS[idx % COHORT_COLORS.length];
                     return (

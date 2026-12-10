@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { apiUrl, wsUrl } from "../config/endpoints";
 import type { SimConfig } from "../types/Strategy";
 
 const MAX_HISTORY = 25_000;
@@ -16,8 +17,7 @@ export function useAegisStream() {
 
     const connect = () => {
       if (disposed) return;
-      const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
-      const ws = new WebSocket(`${proto}//${window.location.host}/ws`);
+      const ws = new WebSocket(wsUrl("/ws"));
       wsRef.current = ws;
 
       ws.onopen = () => {
@@ -69,7 +69,7 @@ export function useAegisStream() {
 
   const postControl = useCallback(async (path: string, body?: unknown) => {
     setLastError(null);
-    const res = await fetch(path, {
+    const res = await fetch(apiUrl(path), {
       method: "POST",
       headers: body !== undefined ? { "Content-Type": "application/json" } : undefined,
       credentials: "include",
@@ -102,7 +102,7 @@ export function useAegisStream() {
   );
 
   const toggleKillSwitch = useCallback(
-    async (active: boolean) => postControl("/api/control/killswitch", { active }),
+    async (active: boolean) => postControl("/api/control/kill-switch", { active }),
     [postControl]
   );
 

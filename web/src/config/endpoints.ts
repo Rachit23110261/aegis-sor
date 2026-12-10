@@ -6,10 +6,15 @@ export function apiUrl(path: string): string {
 }
 
 export function wsUrl(path = "/ws"): string {
-  if (import.meta.env.VITE_WS_URL) {
-    return import.meta.env.VITE_WS_URL;
+  const normalized = path.startsWith("/") ? path : `/${path}`;
+  const explicitWs = (import.meta.env.VITE_WS_URL || "").replace(/\/$/, "");
+  if (explicitWs) {
+    return explicitWs.endsWith(normalized) ? explicitWs : `${explicitWs}${normalized}`;
+  }
+  if (apiBase) {
+    const derivedWsBase = apiBase.replace(/^http(s?):\/\//, "ws$1://");
+    return `${derivedWsBase}${normalized}`;
   }
   const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
-  const normalized = path.startsWith("/") ? path : `/${path}`;
   return `${proto}//${window.location.host}${normalized}`;
 }
