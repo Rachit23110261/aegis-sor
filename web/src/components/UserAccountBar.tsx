@@ -36,7 +36,7 @@ export function UserAccountBar() {
       });
       window.google.accounts.id.renderButton(googleBtnRef.current, {
         theme: "filled_black",
-        size: "medium",
+        size: "small",
         shape: "pill",
         text: "signin_with",
       });

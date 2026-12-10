@@ -70,62 +70,66 @@ const venueTag = (id?: number): string => (id && id > 0 ? `V${id}` : "—");
 const styles: Record<string, React.CSSProperties> = {
   grid: {
     display: "grid",
-    gridTemplateColumns: "repeat(auto-fit, minmax(250px, 1fr))",
-    gap: "12px",
-    marginBottom: "14px",
+    gridTemplateColumns: "repeat(auto-fit, minmax(240px, 1fr))",
+    gap: "8px",
+    marginBottom: "10px",
   },
   card: {
-    background: "rgba(15, 23, 42, 0.88)",
-    border: "1px solid rgba(51, 65, 85, 0.7)",
-    borderRadius: "10px",
-    padding: "13px 16px",
+    background: "#ffffff",
+    border: "1px solid #b9b9b9",
+    borderRadius: "6px",
+    padding: "8px 10px",
     display: "flex",
     flexDirection: "column",
     justifyContent: "space-between",
-    gap: "6px",
+    gap: "4px",
   },
   header: {
     display: "flex",
     alignItems: "center",
     justifyContent: "space-between",
-    gap: "8px",
+    gap: "6px",
+    paddingBottom: "4px",
+    borderBottom: "1px solid #e1e1e1",
   },
   title: {
+    fontFamily: "Verdana, Arial, sans-serif",
     fontSize: "11px",
     fontWeight: 700,
-    letterSpacing: "0.08em",
-    textTransform: "uppercase",
-    color: "#94a3b8",
+    color: "#3B5998",
   },
   badge: {
-    fontSize: "10px",
+    fontSize: "10.5px",
     fontWeight: 700,
-    fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace",
-    padding: "2px 6px",
-    borderRadius: "4px",
+    fontFamily: '"Courier New", Courier, monospace',
+    padding: "1px 5px",
+    borderRadius: "2px",
+    background: "#f8f8f8",
+    border: "1px solid #e1e1e1",
   },
   primary: {
-    fontSize: "19px",
+    fontSize: "15px",
     fontWeight: 700,
-    fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace",
-    letterSpacing: "-0.02em",
-    color: "#f1f5f9",
+    fontFamily: '"Courier New", Courier, monospace',
+    color: "#000000",
     display: "flex",
     alignItems: "baseline",
-    gap: "7px",
+    gap: "6px",
     flexWrap: "wrap",
+    paddingTop: "2px",
   },
   subRow: {
     display: "flex",
     alignItems: "center",
     justifyContent: "space-between",
-    gap: "8px",
-    fontSize: "12px",
-    color: "#94a3b8",
+    gap: "6px",
+    fontFamily: "Verdana, Arial, sans-serif",
+    fontSize: "11px",
+    color: "#555555",
   },
   mono: {
-    fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace",
-    color: "#cbd5e1",
+    fontFamily: '"Courier New", Courier, monospace',
+    color: "#000000",
   },
 };
 
@@ -180,8 +184,9 @@ export const MarketStateBar: React.FC<MarketStateBarProps> = ({
             <span
               style={{
                 ...styles.badge,
-                background: "rgba(245, 158, 11, 0.16)",
-                color: "#fcd34d",
+                background: "#ffffdd",
+                borderColor: "#d4a72c",
+                color: "#cc6600",
               }}
             >
               1-SIDED
@@ -190,8 +195,9 @@ export const MarketStateBar: React.FC<MarketStateBarProps> = ({
             <span
               style={{
                 ...styles.badge,
-                background: "rgba(16, 185, 129, 0.16)",
-                color: "#6ee7b7",
+                background: "#f2fbf2",
+                borderColor: "#a7d7a7",
+                color: "#008000",
               }}
             >
               {venueTag(nbbo?.bestBidVenue)} × {venueTag(nbbo?.bestAskVenue)}
@@ -200,9 +206,9 @@ export const MarketStateBar: React.FC<MarketStateBarProps> = ({
         </div>
 
         <div style={styles.primary}>
-          <span style={{ color: "#34d399" }}>{bidStr}</span>
-          <span style={{ color: "#475569" }}>/</span>
-          <span style={{ color: "#fb7185" }}>{askStr}</span>
+          <span style={{ color: "#008000" }}>{bidStr}</span>
+          <span style={{ color: "#888888" }}>/</span>
+          <span style={{ color: "#cc0000" }}>{askStr}</span>
         </div>
 
         <div style={styles.subRow}>
@@ -220,8 +226,7 @@ export const MarketStateBar: React.FC<MarketStateBarProps> = ({
           <span
             style={{
               ...styles.badge,
-              background: "rgba(30, 41, 59, 0.9)",
-              color: driftBps > 0 ? "#34d399" : driftBps < 0 ? "#fb7185" : "#94a3b8",
+              color: driftBps > 0 ? "#008000" : driftBps < 0 ? "#cc0000" : "#555555",
             }}
           >
             Drift {fmtSigned(driftBps, 1)} bps
@@ -231,13 +236,13 @@ export const MarketStateBar: React.FC<MarketStateBarProps> = ({
         <div style={styles.primary}>
           <span
             style={{
-              color: ofi > 0.15 ? "#34d399" : ofi < -0.15 ? "#fb7185" : "#f1f5f9",
+              color: ofi > 0.15 ? "#008000" : ofi < -0.15 ? "#cc0000" : "#000000",
             }}
           >
             OFI {fmtSigned(ofi, 2)}
           </span>
-          <span style={{ color: "#475569" }}>•</span>
-          <span style={{ color: "#7dd3fc", fontSize: "16px" }}>
+          <span style={{ color: "#888888" }}>•</span>
+          <span style={{ color: "#3B5998", fontSize: "14px" }}>
             {volBps.toFixed(1)} bps vol
           </span>
         </div>
@@ -257,8 +262,7 @@ export const MarketStateBar: React.FC<MarketStateBarProps> = ({
           <span
             style={{
               ...styles.badge,
-              background: "rgba(245, 158, 11, 0.14)",
-              color: "#fcd34d",
+              color: dispersionBps > 5 ? "#cc6600" : "#555555",
             }}
           >
             Disp: {dispersionBps.toFixed(1)} bps
@@ -269,7 +273,14 @@ export const MarketStateBar: React.FC<MarketStateBarProps> = ({
           <span>
             {insideBidQty.toLocaleString()} × {insideAskQty.toLocaleString()}
           </span>
-          <span style={{ fontSize: "12px", fontWeight: 500, color: "#94a3b8" }}>
+          <span
+            style={{
+              fontFamily: "Verdana, Arial, sans-serif",
+              fontSize: "11px",
+              fontWeight: 400,
+              color: "#555555",
+            }}
+          >
             sh inside
           </span>
         </div>
@@ -277,7 +288,7 @@ export const MarketStateBar: React.FC<MarketStateBarProps> = ({
         <div style={{ ...styles.subRow, ...styles.mono }}>
           {shares.map((v) => (
             <span key={v.venueId}>
-              <span style={{ color: "#94a3b8" }}>{v.label}:</span> {v.sharePct.toFixed(0)}%
+              <span style={{ color: "#555555" }}>{v.label}:</span> {v.sharePct.toFixed(0)}%
             </span>
           ))}
         </div>
@@ -290,9 +301,9 @@ export const MarketStateBar: React.FC<MarketStateBarProps> = ({
           <span
             style={{
               ...styles.badge,
-              background:
-                riskRejects > 0 ? "rgba(244, 63, 94, 0.2)" : "rgba(30, 41, 59, 0.9)",
-              color: riskRejects > 0 ? "#fda4af" : "#94a3b8",
+              background: riskRejects > 0 ? "#fff4f4" : "#f8f8f8",
+              borderColor: riskRejects > 0 ? "#e0a0a0" : "#e1e1e1",
+              color: riskRejects > 0 ? "#cc0000" : "#555555",
             }}
           >
             Rejects: {riskRejects.toLocaleString()}
@@ -300,11 +311,11 @@ export const MarketStateBar: React.FC<MarketStateBarProps> = ({
         </div>
 
         <div style={styles.primary}>
-          <span style={{ color: slippageSavedBps >= 0 ? "#34d399" : "#fb7185" }}>
+          <span style={{ color: slippageSavedBps >= 0 ? "#008000" : "#cc0000" }}>
             {fmtSigned(slippageSavedBps, 2)} bps
           </span>
-          <span style={{ color: "#475569" }}>•</span>
-          <span style={{ fontSize: "16px" }}>{fillRatePct.toFixed(1)}% fill</span>
+          <span style={{ color: "#888888" }}>•</span>
+          <span style={{ fontSize: "14px" }}>{fillRatePct.toFixed(1)}% fill</span>
         </div>
 
         <div style={{ ...styles.subRow, ...styles.mono }}>

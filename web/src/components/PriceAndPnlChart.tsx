@@ -7,7 +7,7 @@ interface Props {
   cohortNames: string[];
 }
 
-const COHORT_COLORS = ["#a855f7", "#f59e0b", "#10b981", "#ec4899", "#06b6d4", "#eab308"];
+const COHORT_COLORS = ["#aa00aa", "#d97706", "#008000", "#cc0000", "#0066cc", "#0d9488"];
 const DASH_PATTERNS: (string | undefined)[] = [undefined, "7 4", "2 3", "10 4 2 4", "4 4", "12 3"];
 const MIN_SCALE = 0.25;
 const MAX_SCALE = 16;
@@ -65,7 +65,6 @@ export const PriceAndPnlChart: React.FC<Props> = ({ history, referenceP0, cohort
   const [fitToView, setFitToView] = useState<boolean>(false);
   const [viewportW, setViewportW] = useState<number>(1180);
 
-  // Track visible scroll container width so "Fit All" scales dynamically
   useEffect(() => {
     const el = scrollRef.current;
     if (!el) return;
@@ -78,7 +77,6 @@ export const PriceAndPnlChart: React.FC<Props> = ({ history, referenceP0, cohort
     return () => ro.disconnect();
   }, [history.length >= 2]);
 
-  // Keep viewport anchored either at live edge or around the center point being inspected
   useLayoutEffect(() => {
     const el = scrollRef.current;
     if (!el) return;
@@ -224,7 +222,6 @@ export const PriceAndPnlChart: React.FC<Props> = ({ history, referenceP0, cohort
     pnlTop + (1 - (val - loPnl) / (hiPnl - loPnl)) * pnlH;
   const zeroPnlY = yPnl(0);
 
-  // Compute non-overlapping X-axis tick markers spaced ~115px apart regardless of zoom level
   const markerIndices: number[] = [];
   let lastMarkerX = -Infinity;
   for (let i = 0; i < series.length; i++) {
@@ -263,13 +260,12 @@ export const PriceAndPnlChart: React.FC<Props> = ({ history, referenceP0, cohort
     <div className="panel chart-panel">
       <div className="panel-header chart-top-bar">
         <div className="chart-title-block">
-          <span>ENDOGENOUS NBBO PRICE DISCOVERY &amp; COHORT MTM PNL (₹)</span>
+          <span>Endogenous NBBO Price Discovery &amp; Cohort MTM PnL (₹)</span>
           <span className="chart-span-pill">
             {series.length.toLocaleString()} pts • T{series[0].tick} → T{series[lastIdx].tick}
           </span>
         </div>
 
-        {/* X-Axis Scale / Zoom Toolbar */}
         <div className="chart-zoom-controls" title="Adjust X-axis time scale (or Ctrl + Wheel on chart)">
           <span className="zoom-label">X-Scale</span>
           <button
@@ -319,7 +315,7 @@ export const PriceAndPnlChart: React.FC<Props> = ({ history, referenceP0, cohort
             const latestPnl = getCohortPnL(lastFrame, name);
             return (
               <span key={name} style={{ color: COHORT_COLORS[idx % COHORT_COLORS.length] }}>
-                ● {name} (₹{latestPnl.toFixed(2)})
+                ■ {name} (₹{latestPnl.toFixed(2)})
               </span>
             );
           })}
@@ -332,7 +328,6 @@ export const PriceAndPnlChart: React.FC<Props> = ({ history, referenceP0, cohort
       </div>
 
       <div className="chart-scroll-shell">
-        {/* Pinned Left Y-Axis */}
         <svg
           width={yAxisW}
           height={totalH}
@@ -348,8 +343,9 @@ export const PriceAndPnlChart: React.FC<Props> = ({ history, referenceP0, cohort
                 x={yAxisW - 8}
                 y={y + 4}
                 textAnchor="end"
-                fill="#94a3b8"
-                fontSize="11"
+                fill="#333333"
+                fontFamily="Verdana, Arial, sans-serif"
+                fontSize="10.5"
               >
                 ₹{val.toFixed(2)}
               </text>
@@ -360,25 +356,25 @@ export const PriceAndPnlChart: React.FC<Props> = ({ history, referenceP0, cohort
             x={yAxisW - 8}
             y={pnlTop - 14}
             textAnchor="end"
-            fill="#64748b"
+            fill="#3B5998"
+            fontFamily="Verdana, Arial, sans-serif"
             fontSize="10"
-            fontWeight="600"
+            fontWeight="700"
           >
             MTM PNL
           </text>
 
-          <text x={yAxisW - 8} y={yPnl(hiPnl) + 4} textAnchor="end" fill="#94a3b8" fontSize="10">
+          <text x={yAxisW - 8} y={yPnl(hiPnl) + 4} textAnchor="end" fill="#333333" fontSize="10">
             {formatPnlAxis(hiPnl)}
           </text>
-          <text x={yAxisW - 8} y={zeroPnlY + 4} textAnchor="end" fill="#cbd5e1" fontSize="10">
+          <text x={yAxisW - 8} y={zeroPnlY + 4} textAnchor="end" fill="#000000" fontWeight="700" fontSize="10">
             ₹0
           </text>
-          <text x={yAxisW - 8} y={yPnl(loPnl) + 4} textAnchor="end" fill="#94a3b8" fontSize="10">
+          <text x={yAxisW - 8} y={yPnl(loPnl) + 4} textAnchor="end" fill="#333333" fontSize="10">
             {formatPnlAxis(loPnl)}
           </text>
         </svg>
 
-        {/* Horizontally Scrollable Full-Simulation Canvas */}
         <div
           ref={scrollRef}
           className="chart-scroll-track"
@@ -392,7 +388,6 @@ export const PriceAndPnlChart: React.FC<Props> = ({ history, referenceP0, cohort
             onMouseMove={handleSvgMouseMove}
             onMouseLeave={() => setHoverIdx(null)}
           >
-            {/* Price Horizontal Gridlines */}
             {[0, 0.5, 1].map((t) => {
               const val = loP + t * (hiP - loP);
               const y = yPrice(val);
@@ -403,13 +398,12 @@ export const PriceAndPnlChart: React.FC<Props> = ({ history, referenceP0, cohort
                   y1={y}
                   x2={plotW}
                   y2={y}
-                  stroke="#1e293b"
+                  stroke="#e1e1e1"
                   strokeDasharray="3 3"
                 />
               );
             })}
 
-            {/* Vertical Tick Gridlines & Non-Overlapping X-Axis Labels */}
             {markerIndices.map((idx) => {
               const s = series[idx];
               const x = xAt(idx);
@@ -420,14 +414,14 @@ export const PriceAndPnlChart: React.FC<Props> = ({ history, referenceP0, cohort
                     y1={priceTop}
                     x2={x}
                     y2={pnlBottom}
-                    stroke="#1e293b"
-                    strokeOpacity="0.65"
+                    stroke="#eaeaea"
                   />
                   <text
                     x={x}
                     y={priceBottom + 16}
                     textAnchor="middle"
-                    fill="#64748b"
+                    fill="#555555"
+                    fontFamily="Verdana, Arial, sans-serif"
                     fontSize="10"
                   >
                     T{s.tick}
@@ -436,27 +430,25 @@ export const PriceAndPnlChart: React.FC<Props> = ({ history, referenceP0, cohort
               );
             })}
 
-            {/* Reference P0 & NBBO Curves */}
             <line
               x1={0}
               y1={p0Y}
               x2={plotW}
               y2={p0Y}
-              stroke="#64748b"
-              strokeDasharray="5 4"
+              stroke="#888888"
+              strokeDasharray="4 4"
             />
-            <polyline fill="none" stroke="#ef4444" strokeWidth="1.2" opacity="0.75" points={askLine} />
-            <polyline fill="none" stroke="#22c55e" strokeWidth="1.2" opacity="0.75" points={bidLine} />
-            <polyline fill="none" stroke="#38bdf8" strokeWidth="2.2" points={midLine} />
+            <polyline fill="none" stroke="#cc0000" strokeWidth="1.2" opacity="0.8" points={askLine} />
+            <polyline fill="none" stroke="#008000" strokeWidth="1.2" opacity="0.8" points={bidLine} />
+            <polyline fill="none" stroke="#3B5998" strokeWidth="2.2" points={midLine} />
 
-            {/* PnL Zero Baseline & Cohort Curves */}
             <line
               x1={0}
               y1={zeroPnlY}
               x2={plotW}
               y2={zeroPnlY}
-              stroke="#334155"
-              strokeDasharray="4 4"
+              stroke="#999999"
+              strokeDasharray="3 3"
             />
             {activeNames.map((name: string, idx: number) => {
               const color = COHORT_COLORS[idx % COHORT_COLORS.length];
@@ -479,7 +471,6 @@ export const PriceAndPnlChart: React.FC<Props> = ({ history, referenceP0, cohort
               );
             })}
 
-            {/* Interactive Hover Crosshair & Readout */}
             {hoverSample && hoverFrame && (
               <g pointerEvents="none">
                 <line
@@ -487,28 +478,55 @@ export const PriceAndPnlChart: React.FC<Props> = ({ history, referenceP0, cohort
                   y1={priceTop}
                   x2={hoverX}
                   y2={pnlBottom}
-                  stroke="#94a3b8"
+                  stroke="#777777"
                   strokeWidth="1"
                   strokeDasharray="3 3"
                 />
-                <circle cx={hoverX} cy={yPrice(hoverSample.mid)} r={4} fill="#38bdf8" />
+                <circle
+                  cx={hoverX}
+                  cy={yPrice(hoverSample.mid)}
+                  r={4}
+                  fill="#3B5998"
+                  stroke="#ffffff"
+                  strokeWidth="1.5"
+                />
 
                 <g transform={`translate(${tooltipX}, ${priceTop + 6})`}>
                   <rect
                     width={tooltipW}
                     height={tooltipH}
-                    rx={6}
-                    fill="#090f1d"
-                    fillOpacity="0.94"
-                    stroke="#334155"
+                    rx={3}
+                    fill="#ffffff"
+                    fillOpacity="0.97"
+                    stroke="#b9b9b9"
                   />
-                  <text x={10} y={18} fill="#f8fafc" fontSize="11" fontWeight="700">
+                  <text
+                    x={10}
+                    y={18}
+                    fill="#000000"
+                    fontFamily="Verdana, Arial, sans-serif"
+                    fontSize="11"
+                    fontWeight="700"
+                  >
                     Tick T{hoverSample.tick}
                   </text>
-                  <text x={10} y={35} fill="#38bdf8" fontSize="10.5">
+                  <text
+                    x={10}
+                    y={35}
+                    fill="#3B5998"
+                    fontFamily="Verdana, Arial, sans-serif"
+                    fontSize="10.5"
+                    fontWeight="700"
+                  >
                     Mid ₹{hoverSample.mid.toFixed(2)}
                   </text>
-                  <text x={10} y={50} fill="#94a3b8" fontSize="10">
+                  <text
+                    x={10}
+                    y={50}
+                    fill="#444444"
+                    fontFamily="Verdana, Arial, sans-serif"
+                    fontSize="10"
+                  >
                     Bid ₹{hoverSample.bid.toFixed(2)} / Ask ₹{hoverSample.ask.toFixed(2)}
                   </text>
                   {activeNames.map((name: string, idx: number) => {
@@ -520,9 +538,11 @@ export const PriceAndPnlChart: React.FC<Props> = ({ history, referenceP0, cohort
                         x={10}
                         y={68 + idx * 16}
                         fill={color}
+                        fontFamily="Verdana, Arial, sans-serif"
                         fontSize="10.5"
+                        fontWeight="700"
                       >
-                        ● {name.slice(0, 18)}: ₹{pnl.toFixed(2)}
+                        ■ {name.slice(0, 18)}: ₹{pnl.toFixed(2)}
                       </text>
                     );
                   })}
