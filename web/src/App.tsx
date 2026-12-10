@@ -195,13 +195,7 @@ export function App() {
               </button>
             </>
           )}
-          <button
-            type="button"
-            className={`btn outline-danger ${killSwitch ? "active-kill" : ""}`}
-            onClick={() => void toggleKillSwitch(!killSwitch)}
-          >
-            {killSwitch ? "KILL-SWITCH ON" : "KILL-SWITCH"}
-          </button>
+          
         </div>
       </nav>
 
