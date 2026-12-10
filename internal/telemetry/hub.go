@@ -382,9 +382,10 @@ func (h *Hub) handleLeaderboardPublish(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	secret := os.Getenv("ADMIN_CRON_SECRET")
-	authHeader := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+	secret := strings.TrimSpace(os.Getenv("ADMIN_CRON_SECRET"))
+	authHeader := strings.TrimSpace(strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "))
 	if secret == "" || subtle.ConstantTimeCompare([]byte(authHeader), []byte(secret)) != 1 {
+		log.Printf("[leaderboard-worker] unauthorized publish attempt (secret_set=%v, got_len=%d, expected_len=%d)", secret != "", len(authHeader), len(secret))
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
