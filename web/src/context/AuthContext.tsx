@@ -7,6 +7,8 @@ import {
   type ReactNode,
 } from "react";
 
+import { apiUrl } from "../config/endpoints";
+
 export interface AuthUser {
   id: string;
   email: string;
@@ -38,9 +40,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [devBypassAvailable, setDevBypassAvailable] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
 
+  
   const refreshAuth = useCallback(async () => {
     try {
-      const res = await fetch("/api/auth/me", { credentials: "include" });
+      const res = await fetch(apiUrl("/api/auth/me"), { credentials: "include" });
       if (res.ok) {
         const body = await res.json();
         setUser(body.user ?? null);
@@ -64,12 +67,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   const loginWithGoogle = useCallback(async (credential: string) => {
     setAuthError(null);
-    const res = await fetch("/api/auth/google", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      credentials: "include",
-      body: JSON.stringify({ credential }),
-    });
+    const res = await fetch(apiUrl("/api/auth/google"), {
+  method: "POST",
+  headers: { "Content-Type": "application/json" },
+  credentials: "include",
+  body: JSON.stringify({ credential }),
+});
     const body = await res.json().catch(() => ({}));
     if (!res.ok) {
       const msg = body.error || "Google sign-in failed";
@@ -81,10 +84,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   const loginAsDev = useCallback(async () => {
     setAuthError(null);
-    const res = await fetch("/api/auth/dev-login", {
-      method: "POST",
-      credentials: "include",
-    });
+    const res = await fetch(apiUrl("/api/auth/dev-login"), {
+  method: "POST",
+  credentials: "include",
+})
     const body = await res.json().catch(() => ({}));
     if (!res.ok) {
       const msg = body.error || "Dev sign-in failed";
@@ -97,10 +100,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const logout = useCallback(async () => {
     setAuthError(null);
     try {
-      await fetch("/api/auth/logout", {
-        method: "POST",
-        credentials: "include",
-      });
+      await fetch(apiUrl("/api/auth/logout"), {
+  method: "POST",
+  credentials: "include",
+});
     } finally {
       setUser(null);
     }

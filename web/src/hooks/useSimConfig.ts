@@ -10,6 +10,7 @@ import type {
   StrategyParamSpec,
   StrategyVersionItem,
 } from "../types/Strategy";
+import { apiUrl } from "../config/endpoints";
 
 const DEFAULT_COHORTS: CohortSpec[] = [
   {
@@ -91,8 +92,8 @@ export function useSimConfig() {
 
   const refreshCatalog = useCallback(async () => {
     try {
-      const catRes = await fetch("/api/strategies/catalog", {
-        credentials: "include",
+      const catRes = await fetch(apiUrl("/api/strategies/catalog"), {
+      credentials: "include",
       });
       if (catRes.ok) {
         const data = (await catRes.json()) as Partial<StrategyCatalog>;
@@ -108,7 +109,9 @@ export function useSimConfig() {
     }
 
     try {
-      const res = await fetch("/api/strategies");
+      const res = await fetch(apiUrl("/api/strategies"), {
+      credentials: "include",
+      });
       if (res.ok) {
         const builtin = (await res.json()) as BuiltinStrategyDescriptor[];
         setCatalog({ builtin: builtin ?? [], mine: [], blackboxOpponents: [] });

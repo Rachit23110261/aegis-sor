@@ -1,19 +1,13 @@
-const API_BASE = import.meta.env.VITE_API_BASE_URL ?? '';
+import { apiUrl } from "../config/endpoints";
 
-export async function apiFetch<T>(path: string, init: RequestInit = {}): Promise<T> {
-  const res = await fetch(`${API_BASE}${path}`, {
+export async function apiFetch(path: string, init: RequestInit = {}) {
+  const res = await fetch(apiUrl(path), {
     ...init,
-    credentials: 'include',
+    credentials: "include",
     headers: {
-      'Content-Type': 'application/json',
+      ...(init.body !== undefined ? { "Content-Type": "application/json" } : {}),
       ...(init.headers ?? {}),
     },
   });
-
-  if (!res.ok) {
-    const errBody = await res.json().catch(() => ({ error: res.statusText }));
-    throw new Error(errBody.error || `Request failed (${res.status})`);
-  }
-
-  return res.json() as Promise<T>;
+  return res;
 }
