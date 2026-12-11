@@ -10,6 +10,11 @@ on:
         description: "Target batch date (YYYY-MM-DD, leave blank for today UTC)"
         required: false
         default: ""
+      force:
+        description: "Re-evaluate even if date is already PUBLISHED"
+        type: boolean
+        required: false
+        default: false
 
 jobs:
   publish:
@@ -29,19 +34,31 @@ jobs:
           echo "Backend did not wake in time"
           exit 1
 
-      - name: Trigger leaderboard-worker batch
+      - name: Trigger leaderboard-worker batch and wait for publish
         env:
           ADMIN_CRON_SECRET: ${{ secrets.ADMIN_CRON_SECRET }}
           INPUT_DATE: ${{ github.event.inputs.date }}
+          INPUT_FORCE: ${{ github.event.inputs.force }}
         run: |
-          if [ -n "$INPUT_DATE" ]; then
-            BODY="{\"date\":\"$INPUT_DATE\"}"
-          else
-            BODY="{}"
-          fi
+          TARGET_DATE="${INPUT_DATE:-$(date -u +%Y-%m-%d)}"
+          BODY="{\"date\":\"$TARGET_DATE\",\"force\":${INPUT_FORCE:-false}}"
 
           curl -f -s -S -X POST \
             -H "Authorization: Bearer $ADMIN_CRON_SECRET" \
             -H "Content-Type: application/json" \
             -d "$BODY" \
             "https://clashbook-api.onrender.com/api/admin/leaderboard/publish"
+
+          echo ""
+          echo "Waiting for $TARGET_DATE batch to publish..."
+          for i in $(seq 1 24); do
+            sleep 5
+            RESP=$(curl -s "https://clashbook-api.onrender.com/api/leaderboard" || true)
+            if echo "$RESP" | grep -q "\"evaluationDate\":\"$TARGET_DATE\""; then
+              echo "Published $TARGET_DATE successfully!"
+              exit 0
+            fi
+            echo "Still evaluating (check $i/24)..."
+          done
+          echo "Batch did not publish within 120s — check Render logs"
+          exit 1

@@ -17,6 +17,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -391,7 +392,8 @@ func (h *Hub) handleLeaderboardPublish(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var req struct {
-		Date string `json:"date"`
+		Date  string `json:"date"`
+		Force bool   `json:"force"`
 	}
 	if r.Body != nil {
 		_ = json.NewDecoder(r.Body).Decode(&req)
@@ -413,31 +415,51 @@ func (h *Hub) handleLeaderboardPublish(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	go func(targetDate string) {
+	go func(targetDate string, forceRerun bool) {
 		defer h.leaderboardRunning.Store(false)
-		log.Printf("[leaderboard-worker] starting batch for date=%s", targetDate)
+		debug.FreeOSMemory()
+		log.Printf("[leaderboard-worker] starting batch for date=%s force=%v", targetDate, forceRerun)
+
+		args := []string{"--date", targetDate}
+		if forceRerun {
+			args = append(args, "--force")
+		}
 
 		var cmd *exec.Cmd
 		if _, err := os.Stat("/app/bin/leaderboard-worker"); err == nil {
-			cmd = exec.Command("/app/bin/leaderboard-worker", "--date", targetDate)
+			cmd = exec.Command("/app/bin/leaderboard-worker", args...)
 		} else {
-			cmd = exec.Command("go", "run", "./cmd/leaderboard-worker", "--date", targetDate)
+			goArgs := append([]string{"run", "./cmd/leaderboard-worker"}, args...)
+			cmd = exec.Command("go", goArgs...)
 		}
-		cmd.Env = os.Environ()
 
-		out, err := cmd.CombinedOutput()
-		if err != nil {
-			log.Printf("[leaderboard-worker] date=%s failed: %v\n%s", targetDate, err, string(out))
+		// Cap worker heap at 160MiB so abms-sim + worker + C++ engines stay inside Render's 512MB RAM ceiling
+		env := make([]string, 0, len(os.Environ())+1)
+		for _, kv := range os.Environ() {
+			if !strings.HasPrefix(kv, "GOMEMLIMIT=") {
+				env = append(env, kv)
+			}
+		}
+		env = append(env, "GOMEMLIMIT=160MiB")
+		cmd.Env = env
+
+		// Stream stdout/stderr directly to Render runtime logs in real time
+		cmd.Stdout = os.Stdout
+		cmd.Stderr = os.Stderr
+
+		if err := cmd.Run(); err != nil {
+			log.Printf("[leaderboard-worker] date=%s failed: %v", targetDate, err)
 			return
 		}
-		log.Printf("[leaderboard-worker] date=%s completed:\n%s", targetDate, string(out))
-	}(dateStr)
+		log.Printf("[leaderboard-worker] date=%s completed", targetDate)
+	}(dateStr, req.Force)
 
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusAccepted)
-	_ = json.NewEncoder(w).Encode(map[string]string{
+	_ = json.NewEncoder(w).Encode(map[string]any{
 		"status": "started",
 		"date":   dateStr,
+		"force":  req.Force,
 	})
 }
 
