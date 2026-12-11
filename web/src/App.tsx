@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { AlphaStudio } from "./components/AlphaStudio";
+import { ClashBookLanding } from "./components/ClashBookLanding";
 import { CohortLedgerTable } from "./components/CohortLedgerTable";
 import { ControlBar } from "./components/ControlBar";
 import {
@@ -19,7 +20,7 @@ import { useAegisStream } from "./hooks/useAegisStream";
 import { useSimConfig } from "./hooks/useSimConfig";
 import "./App.css";
 
-type WorkspaceTab = "terminal" | "setup" | "ide" | "leaderboard";
+type WorkspaceTab = "overview" | "terminal" | "setup" | "ide" | "leaderboard";
 
 const FALLBACK_VENUES: VenueTelemetry[] = [1, 2, 3].map((id) => ({
   venueId: id,
@@ -34,7 +35,7 @@ const FALLBACK_VENUES: VenueTelemetry[] = [1, 2, 3].map((id) => ({
 
 export function App() {
   const { user, loading: authLoading } = useAuth();
-  const [activeTab, setActiveTab] = useState<WorkspaceTab>("terminal");
+  const [activeTab, setActiveTab] = useState<WorkspaceTab>("overview");
   const [editingStrategyId, setEditingStrategyId] = useState<string | undefined>();
 
   const {
@@ -75,7 +76,9 @@ export function App() {
 
   const handleLaunch = () => {
     setActiveTab("terminal");
-    void startSimulation(cfg);
+    if (!isRunning && connected) {
+      void startSimulation(cfg);
+    }
   };
 
   const handleDeployOpponent = (entry: LeaderboardEntry) => {
@@ -116,6 +119,16 @@ export function App() {
           <button
             type="button"
             role="tab"
+            aria-selected={activeTab === "overview"}
+            className={`nav-tab ${activeTab === "overview" ? "active" : ""}`}
+            onClick={() => setActiveTab("overview")}
+          >
+            Concept &amp; Benchmarks
+          </button>
+
+          <button
+            type="button"
+            role="tab"
             aria-selected={activeTab === "terminal"}
             className={`nav-tab ${activeTab === "terminal" ? "active" : ""}`}
             onClick={() => setActiveTab("terminal")}
@@ -131,7 +144,7 @@ export function App() {
             className={`nav-tab ${activeTab === "setup" ? "active" : ""}`}
             onClick={() => setActiveTab("setup")}
           >
-            Market & Agents Setup
+            Market &amp; Agents Setup
             <span className="nav-pill">
               {cfg.cohorts.length} cohorts • {totalAgents} agents
             </span>
@@ -195,16 +208,40 @@ export function App() {
               </button>
             </>
           )}
-          
         </div>
       </nav>
+
+      {/* WORKSPACE 0: CONCEPT & MICROSTRUCTURE BENCHMARKS */}
+      {activeTab === "overview" && (
+        <ClashBookLanding
+          connected={connected}
+          isRunning={isRunning}
+          tick={data?.tick ?? 0}
+          totalTicks={data?.totalTicks ?? cfg.totalTicks}
+          simConfig={cfg}
+          history={history}
+          onLaunchSimulator={handleLaunch}
+          onRunConfigBenchmark={() => {
+            if (!isRunning && connected) {
+              void startSimulation({
+                ...cfg,
+                totalTicks: Math.max(cfg.totalTicks, 1000),
+                tickIntervalMs: 1,
+              });
+            }
+          }}
+          onStopSimulation={() => void stopSimulation()}
+          onOpenSetup={() => setActiveTab("setup")}
+          onViewLeaderboard={() => setActiveTab("leaderboard")}
+        />
+      )}
 
       {/* WORKSPACE 1: LIVE MARKET TERMINAL */}
       {activeTab === "terminal" && (
         <>
           <MarketStateBar
             marketState={data?.marketState}
-            defaultP0Rupees ={data?.referenceP0 ?? cfg.p0Rupees}
+            defaultP0Rupees={data?.referenceP0 ?? cfg.p0Rupees}
           />
 
           <main className="workspace">
@@ -229,7 +266,7 @@ export function App() {
         </>
       )}
 
-      {/* WORKSPACE 2:  */}
+      {/* WORKSPACE 2: MARKET & AGENTS SETUP */}
       {activeTab === "setup" && (
         <div className="setup-workspace">
           <ControlBar
