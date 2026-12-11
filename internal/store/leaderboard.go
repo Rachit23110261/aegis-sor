@@ -584,7 +584,7 @@ func (s *PostgresStore) GetPublishedLeaderboard(
 					WHERE mf.owner_id = $2::uuid
 					  AND mf.forked_from_strategy_id = sub.source_strategy_id
 				)
-			END AS already_forked_by_me
+			END AS already_forked_by_me,
 			COALESCE(e.days_evaluated, 1)
 		FROM leaderboard_entries e
 		JOIN leaderboard_submissions sub ON sub.id = e.submission_id
