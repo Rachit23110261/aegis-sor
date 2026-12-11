@@ -235,6 +235,29 @@ func (s *PostgresStore) EnsureProductionLeaderboardSchema(ctx context.Context) e
 
 			CREATE INDEX IF NOT EXISTS idx_lb_entries_run_score
 				ON leaderboard_entries (run_id, aegis_score DESC, sharpe_ratio DESC);
+
+			ALTER TABLE leaderboard_entries
+				ADD COLUMN IF NOT EXISTS days_evaluated INT NOT NULL DEFAULT 1;
+
+			CREATE TABLE IF NOT EXISTS submission_daily_results (
+				submission_id UUID NOT NULL REFERENCES leaderboard_submissions(id) ON DELETE CASCADE,
+				evaluation_date DATE NOT NULL,
+				run_id UUID NOT NULL REFERENCES evaluation_runs(run_id) ON DELETE CASCADE,
+				daily_return_pct DOUBLE PRECISION NOT NULL DEFAULT 0,
+				daily_sharpe DOUBLE PRECISION NOT NULL DEFAULT 0,
+				daily_sortino DOUBLE PRECISION NOT NULL DEFAULT 0,
+				daily_max_dd_pct DOUBLE PRECISION NOT NULL DEFAULT 0,
+				daily_fills BIGINT NOT NULL DEFAULT 0,
+				daily_win_rate_pct DOUBLE PRECISION NOT NULL DEFAULT 0,
+				benchmark_ticks INT NOT NULL DEFAULT 0,
+				step_returns JSONB NOT NULL DEFAULT '[]'::jsonb,
+				regime_breakdown JSONB NOT NULL DEFAULT '[]'::jsonb,
+				created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+				PRIMARY KEY (submission_id, evaluation_date)
+			);
+
+			CREATE INDEX IF NOT EXISTS idx_submission_daily_results_sub_date
+				ON submission_daily_results (submission_id, evaluation_date ASC);
 		`)
 	})
 	return prodLBErr
@@ -562,6 +585,7 @@ func (s *PostgresStore) GetPublishedLeaderboard(
 					  AND mf.forked_from_strategy_id = sub.source_strategy_id
 				)
 			END AS already_forked_by_me
+			COALESCE(e.days_evaluated, 1)
 		FROM leaderboard_entries e
 		JOIN leaderboard_submissions sub ON sub.id = e.submission_id
 		JOIN users u ON u.id = sub.user_id
@@ -591,7 +615,7 @@ func (s *PostgresStore) GetPublishedLeaderboard(
 			&r.AegisScore, &r.SharpeRatio, &r.SortinoRatio, &r.TotalReturnPct, &r.MaxDrawdownPct,
 			&r.TotalFills, &r.WinRatePct, &r.BenchmarkTicks,
 			&regimesRaw, &r.SubmittedAt, &r.ExpiresAt,
-			&r.AlreadyForkedByMe,
+			&r.AlreadyForkedByMe, &r.DaysEvaluated,
 		); err != nil {
 			return &run, nil, err
 		}
@@ -819,9 +843,6 @@ func (s *PostgresStore) ClaimEvaluationRun(
 	if err != nil {
 		return "", false, err
 	}
-	if _, err := tx.Exec(ctx, `DELETE FROM submission_daily_results WHERE evaluation_date = $1::date`, evalDate); err != nil {
-		return "", false, err
-	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
 	var existingRunID, state string
@@ -836,7 +857,9 @@ func (s *PostgresStore) ClaimEvaluationRun(
 		if state == "PUBLISHED" && !forceRerun {
 			return existingRunID, true, nil
 		}
-		// Clean up any partial staged rows from a prior crashed/forced run
+		if _, err := tx.Exec(ctx, `DELETE FROM submission_daily_results WHERE evaluation_date = $1::date`, evalDate); err != nil {
+			return "", false, err
+		}
 		if _, err := tx.Exec(ctx, `DELETE FROM leaderboard_entries WHERE run_id = $1::uuid`, existingRunID); err != nil {
 			return "", false, err
 		}

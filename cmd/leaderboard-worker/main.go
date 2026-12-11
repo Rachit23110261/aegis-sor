@@ -5,8 +5,11 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -29,6 +32,8 @@ func main() {
 	v1Addr := flag.String("v1", "127.0.0.1:9201", "Isolated worker Venue 1 matching engine address")
 	v2Addr := flag.String("v2", "127.0.0.1:9202", "Isolated worker Venue 2 matching engine address")
 	v3Addr := flag.String("v3", "127.0.0.1:9203", "Isolated worker Venue 3 matching engine address")
+	spawnEngines := flag.Bool("spawn-engines", true, "Automatically spawn isolated C++ matching engines for the batch")
+	engineBin := flag.String("engine-bin", "", "Path to matching_engine binary (auto-detected if empty)")
 
 	defaultDate := time.Now().UTC().Format("2006-01-02")
 	evalDate := flag.String("date", defaultDate, "Evaluation date in YYYY-MM-DD format")
@@ -85,6 +90,15 @@ func main() {
 		3: *v3Addr,
 	}
 
+	if *spawnEngines {
+		cleanupEngines, spawnErr := startIsolatedMatchingEngines(*engineBin, venueAddrs)
+		if spawnErr != nil {
+			pgStore.FailEvaluationRun(ctx, runID, spawnErr.Error())
+			log.Fatalf("spawn isolated matching engines failed: %v", spawnErr)
+		}
+		defer cleanupEngines()
+	}
+
 	fmt.Printf("[Leaderboard Worker] Spawning %d competing submissions into shared 3-venue order book across %d regimes...\n",
 		len(activeSubs), len(benchmark.OutOfSampleDailyRegimes))
 
@@ -127,6 +141,75 @@ func main() {
 
 	fmt.Printf("[Leaderboard Worker] PUBLISHED run_id=%s (%d entries ranked, %d disqualified, %d expired past 5-day window).\n",
 		runID, len(outcomes), len(disqualified), expiredCount)
+}
+
+func startIsolatedMatchingEngines(explicitBin string, venueAddrs map[uint8]string) (func(), error) {
+	binPath, err := resolveMatchingEngineBin(explicitBin)
+	if err != nil {
+		return nil, err
+	}
+
+	var procs []*exec.Cmd
+	cleanup := func() {
+		for _, p := range procs {
+			if p != nil && p.Process != nil {
+				_ = p.Process.Kill()
+				_, _ = p.Process.Wait()
+			}
+		}
+	}
+
+	for venueID := uint8(1); venueID <= 3; venueID++ {
+		addr := venueAddrs[venueID]
+		_, port, err := net.SplitHostPort(addr)
+		if err != nil {
+			cleanup()
+			return nil, fmt.Errorf("invalid venue %d address %q: %w", venueID, addr, err)
+		}
+
+		cmd := exec.Command(binPath, fmt.Sprintf("%d", venueID), port)
+		cmd.Stdout = os.Stdout
+		cmd.Stderr = os.Stderr
+		if err := cmd.Start(); err != nil {
+			cleanup()
+			return nil, fmt.Errorf("start venue %d engine (%s %d %s): %w", venueID, binPath, venueID, port, err)
+		}
+		procs = append(procs, cmd)
+		fmt.Printf("[Leaderboard Worker] Spawned isolated Venue %d engine (pid=%d, udp=%s)\n", venueID, cmd.Process.Pid, addr)
+	}
+
+	// Allow OS UDP sockets to finish binding before tick 1 lock-step barrier
+	time.Sleep(200 * time.Millisecond)
+	return cleanup, nil
+}
+
+func resolveMatchingEngineBin(explicitBin string) (string, error) {
+	if explicitBin != "" {
+		if _, err := os.Stat(explicitBin); err == nil {
+			return explicitBin, nil
+		}
+		return "", fmt.Errorf("configured --engine-bin %q not found", explicitBin)
+	}
+
+	ext := ""
+	if runtime.GOOS == "windows" {
+		ext = ".exe"
+	}
+	candidates := []string{
+		"/app/bin/matching_engine" + ext,
+		filepath.Join("bin", "matching_engine"+ext),
+		filepath.Join("cpp-engine", "matching_engine"+ext),
+		"matching_engine" + ext,
+	}
+	for _, c := range candidates {
+		if _, err := os.Stat(c); err == nil {
+			return c, nil
+		}
+	}
+	if p, err := exec.LookPath("matching_engine" + ext); err == nil {
+		return p, nil
+	}
+	return "", fmt.Errorf("matching_engine binary not found in /app/bin, ./bin, ./cpp-engine, or PATH")
 }
 
 func shortHash(h string) string {
