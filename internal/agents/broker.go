@@ -74,6 +74,8 @@ type Broker struct {
 	FillsCount          uint64
 	TotalFeesPaise      uint64 // Cumulative execution + borrow fees paid (in paise)
 	Strategy            Strategy
+	makerFeeBps         float64 // Passive liquidity-providing fee in bps
+	takerFeeBps         float64 // Aggressive liquidity-taking fee in bps
 }
 
 func NewBroker(id uint32, cohort string, initialCash, initialShares, shortMarginBps int64, strategy Strategy) *Broker {
@@ -90,6 +92,48 @@ func NewBroker(id uint32, cohort string, initialCash, initialShares, shortMargin
 		ShortMarginBps: shortMarginBps,
 		Strategy:       strategy,
 	}
+}
+
+// SetFeeSchedule overrides the broker's maker and taker fee rates (in basis points) for a session.
+func (b *Broker) SetFeeSchedule(makerBps, takerBps float64) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if makerBps < 0 {
+		makerBps = 0
+	}
+	if takerBps < 0 {
+		takerBps = 0
+	}
+	b.makerFeeBps = makerBps
+	b.takerFeeBps = takerBps
+}
+
+func (b *Broker) computeFeePaise(execPricePaise int64, qty uint64, isMaker bool) int64 {
+	bps := b.takerFeeBps
+	if isMaker {
+		bps = b.makerFeeBps
+	}
+	return ComputeTradeFeePaiseWithBps(execPricePaise, qty, bps)
+}
+
+func ComputeTradeFeePaise(execPricePaise int64, qty uint64, isMaker bool) int64 {
+	bps := TakerFeeBps
+	if isMaker {
+		bps = MakerFeeBps
+	}
+	return ComputeTradeFeePaiseWithBps(execPricePaise, qty, bps)
+}
+
+func ComputeTradeFeePaiseWithBps(execPricePaise int64, qty uint64, bps float64) int64 {
+	if execPricePaise <= 0 || qty == 0 || bps <= 0 {
+		return 0
+	}
+	notional := float64(execPricePaise) * float64(qty)
+	fee := int64(math.Round(notional * bps / 10_000.0))
+	if fee < 1 {
+		fee = 1
+	}
+	return fee
 }
 
 func (b *Broker) freeCashLocked() int64 {
@@ -119,23 +163,6 @@ func (b *Broker) GetFreeCashPaise() int64 {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.freeCashLocked()
-}
-
-// ComputeTradeFeePaise calculates proportional execution fees in paise (minimum 1 paisa).
-func ComputeTradeFeePaise(execPricePaise int64, qty uint64, isMaker bool) int64 {
-	if execPricePaise <= 0 || qty == 0 {
-		return 0
-	}
-	notional := float64(execPricePaise) * float64(qty)
-	bps := TakerFeeBps
-	if isMaker {
-		bps = MakerFeeBps
-	}
-	fee := int64(math.Round(notional * bps / 10_000.0))
-	if fee < 1 {
-		fee = 1
-	}
-	return fee
 }
 
 // CanAffordAndReserve enforces real-world cash solvency for long buys,

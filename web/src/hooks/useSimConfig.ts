@@ -5,11 +5,11 @@ import type {
   CohortSpec,
   CustomStrategyCatalogItem,
   ParamRange,
-  SimConfig,
   StrategyCatalog,
   StrategyParamSpec,
   StrategyVersionItem,
 } from "../types/Strategy";
+import type { SimConfig } from "../types/telemetry";
 import { apiUrl } from "../config/endpoints";
 
 const DEFAULT_COHORTS: CohortSpec[] = [
@@ -84,6 +84,8 @@ export function useSimConfig() {
 
   const [cfg, setCfg] = useState<SimConfig>({
     p0Rupees: 2500,
+    makerFeeBps: 0.5,
+    takerFeeBps: 2.0,
     cohorts: DEFAULT_COHORTS,
     totalTicks: 1000,
     tickIntervalMs: 2,

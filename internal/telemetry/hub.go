@@ -38,38 +38,44 @@ type CohortMetrics struct {
 	TotalPnL     float64 `json:"totalPnlRupees"`
 	NetInventory int64   `json:"netInventory"`
 	TotalCash    float64 `json:"totalCashRupees"`
+	TotalFees    float64 `json:"totalFeesRupees"`
 }
 
 // TickTelemetry is the real-time JSON frame streamed over WebSocket to the UI.
 type TickTelemetry struct {
-	TimestampMs int64                         `json:"timestampMs"`
-	Tick        uint64                        `json:"tick"`
-	TotalTicks  uint64                        `json:"totalTicks"`
-	Running     bool                          `json:"running"`
-	Paused      bool                          `json:"paused"`
-	KillSwitch  bool                          `json:"killSwitch"`
-	ReferenceP0 float64                       `json:"referenceP0"`
-	MidPrice    float64                       `json:"midPrice"`
-	BestBid     float64                       `json:"bestBid"`
-	BestBidVnu  uint8                         `json:"bestBidVenue"`
-	BestAsk     float64                       `json:"bestAsk"`
-	BestAskVnu  uint8                         `json:"bestAskVenue"`
-	Spread      float64                       `json:"spread"`
-	OrdersSent  uint64                        `json:"ordersSent"`
-	ReportsRecv uint64                        `json:"reportsRecv"`
-	Fills       uint64                        `json:"fills"`
-	Volume      uint64                        `json:"volume"`
-	SORParents  uint64                        `json:"sorParentsRouted"`
-	SORChildren uint64                        `json:"sorChildrenSent"`
-	RiskChecked uint64                        `json:"riskChecked"`
-	RiskRejects uint64                        `json:"riskRejected"`
-	Venues      []orderbook.VenueBookSnapshot `json:"venues"`
-	Cohorts     []CohortMetrics               `json:"cohorts"`
-	MarketState any                           `json:"marketState,omitempty"`
+	TimestampMs        int64                         `json:"timestampMs"`
+	Tick               uint64                        `json:"tick"`
+	TotalTicks         uint64                        `json:"totalTicks"`
+	Running            bool                          `json:"running"`
+	Paused             bool                          `json:"paused"`
+	KillSwitch         bool                          `json:"killSwitch"`
+	ReferenceP0        float64                       `json:"referenceP0"`
+	MidPrice           float64                       `json:"midPrice"`
+	BestBid            float64                       `json:"bestBid"`
+	BestBidVnu         uint8                         `json:"bestBidVenue"`
+	BestAsk            float64                       `json:"bestAsk"`
+	BestAskVnu         uint8                         `json:"bestAskVenue"`
+	Spread             float64                       `json:"spread"`
+	OrdersSent         uint64                        `json:"ordersSent"`
+	ReportsRecv        uint64                        `json:"reportsRecv"`
+	Fills              uint64                        `json:"fills"`
+	Volume             uint64                        `json:"volume"`
+	SORParents         uint64                        `json:"sorParentsRouted"`
+	SORChildren        uint64                        `json:"sorChildrenSent"`
+	RiskChecked        uint64                        `json:"riskChecked"`
+	RiskRejects        uint64                        `json:"riskRejected"`
+	Venues             []orderbook.VenueBookSnapshot `json:"venues"`
+	TotalFeesCollected float64                       `json:"totalFeesCollectedRupees"`
+	MakerFeeBps        float64                       `json:"makerFeeBps"`
+	TakerFeeBps        float64                       `json:"takerFeeBps"`
+	Cohorts            []CohortMetrics               `json:"cohorts"`
+	MarketState        any                           `json:"marketState,omitempty"`
 }
 
 type SimConfig struct {
 	P0Rupees             float64                                   `json:"p0Rupees"`
+	MakerFeeBps          *float64                                  `json:"makerFeeBps,omitempty"`
+	TakerFeeBps          *float64                                  `json:"takerFeeBps,omitempty"`
 	Cohorts              []agents.CohortSpec                       `json:"cohorts"`
 	TotalTicks           uint64                                    `json:"totalTicks"`
 	TickInterval         int                                       `json:"tickIntervalMs"`
@@ -676,6 +682,14 @@ func (h *Hub) handleStart(w http.ResponseWriter, r *http.Request) {
 	}
 	if cfg.TickInterval < 0 {
 		cfg.TickInterval = 2
+	}
+	if cfg.MakerFeeBps != nil && (math.IsNaN(*cfg.MakerFeeBps) || math.IsInf(*cfg.MakerFeeBps, 0) || *cfg.MakerFeeBps < 0) {
+		zero := 0.0
+		cfg.MakerFeeBps = &zero
+	}
+	if cfg.TakerFeeBps != nil && (math.IsNaN(*cfg.TakerFeeBps) || math.IsInf(*cfg.TakerFeeBps, 0) || *cfg.TakerFeeBps < 0) {
+		zero := 0.0
+		cfg.TakerFeeBps = &zero
 	}
 	callerUserID := h.resolveCallerUserID(r)
 	compiledCustom, err := h.resolveCustomCohorts(r.Context(), callerUserID, cfg.Cohorts)

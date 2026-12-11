@@ -261,7 +261,12 @@ export function App() {
               ))}
             </div>
 
-            <CohortLedgerTable cohorts={data?.cohorts ?? []} />
+            <CohortLedgerTable
+  cohorts={data?.cohorts ?? []}
+  totalFeesCollectedRupees={data?.totalFeesCollectedRupees}
+  makerFeeBps={data?.makerFeeBps}
+  takerFeeBps={data?.takerFeeBps}
+/>
           </main>
         </>
       )}

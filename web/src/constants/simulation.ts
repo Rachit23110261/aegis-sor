@@ -51,6 +51,8 @@ export const buildDefaultParams = (
 
 export const INITIAL_SIM_CONFIG: SimConfig = {
   p0Rupees: 2500,
+  makerFeeBps: 0.5,
+  takerFeeBps: 2.0,
   totalTicks: 2000,
   tickIntervalMs: 2,
   seed: 42,

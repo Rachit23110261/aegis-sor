@@ -23,6 +23,7 @@ export interface CohortMetrics {
   totalPnlRupees: number;
   netInventory: number;
   totalCashRupees: number;
+  totalFeesRupees: number;
 }
 
 export interface ParamRange {
@@ -58,6 +59,8 @@ export interface CohortSpec {
 
 export interface SimConfig {
   p0Rupees: number;
+  makerFeeBps: number;
+  takerFeeBps: number;
   cohorts: CohortSpec[];
   totalTicks: number;
   tickIntervalMs: number;
@@ -89,6 +92,9 @@ export interface TickTelemetry {
   venues: VenueBookSnapshot[];
   cohorts: CohortMetrics[];
   marketState?: MarketStatePayload;
+  totalFeesCollectedRupees: number;
+makerFeeBps: number;
+takerFeeBps: number;
 }
 
 export interface PricePoint {

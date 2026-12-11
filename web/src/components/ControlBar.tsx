@@ -25,6 +25,28 @@ export function ControlBar({
   onStop,
   onToggleKillSwitch,
 }: ControlBarProps) {
+  const makerFeeBps = cfg.makerFeeBps ?? 0.5;
+  const takerFeeBps = cfg.takerFeeBps ?? 2.0;
+
+  const activePreset =
+    makerFeeBps === 0 && takerFeeBps === 0
+      ? "0-0"
+      : makerFeeBps === 0.5 && takerFeeBps === 2.0
+        ? "0.5-2"
+        : makerFeeBps === 0.5 && takerFeeBps === 3.0
+          ? "0.5-3"
+          : "custom";
+
+  const handlePresetChange = (preset: string) => {
+    if (preset === "0-0") {
+      onUpdateConfig({ makerFeeBps: 0, takerFeeBps: 0 });
+    } else if (preset === "0.5-2") {
+      onUpdateConfig({ makerFeeBps: 0.5, takerFeeBps: 2.0 });
+    } else if (preset === "0.5-3") {
+      onUpdateConfig({ makerFeeBps: 0.5, takerFeeBps: 3.0 });
+    }
+  };
+
   return (
     <section className="panel control-bar">
       <div className="config-fields">
@@ -36,6 +58,45 @@ export function ControlBar({
             value={cfg.p0Rupees}
             disabled={isRunning}
             onChange={(e) => onUpdateConfig({ p0Rupees: Number(e.target.value) })}
+          />
+        </label>
+        <label>
+          <span>Fee Schedule</span>
+          <select
+            value={activePreset}
+            disabled={isRunning}
+            onChange={(e) => handlePresetChange(e.target.value)}
+          >
+            <option value="0.5-2">0.5 / 2.0 bps (Standard)</option>
+            <option value="0-0">0 / 0 bps (Zero-Sum)</option>
+            <option value="0.5-3">0.5 / 3.0 bps (Intraday + STT)</option>
+            <option value="custom">Custom (bps)</option>
+          </select>
+        </label>
+        <label>
+          <span>Maker (bps)</span>
+          <input
+            type="number"
+            min="0"
+            step="0.1"
+            value={makerFeeBps}
+            disabled={isRunning}
+            onChange={(e) =>
+              onUpdateConfig({ makerFeeBps: Math.max(0, Number(e.target.value)) })
+            }
+          />
+        </label>
+        <label>
+          <span>Taker (bps)</span>
+          <input
+            type="number"
+            min="0"
+            step="0.1"
+            value={takerFeeBps}
+            disabled={isRunning}
+            onChange={(e) =>
+              onUpdateConfig({ takerFeeBps: Math.max(0, Number(e.target.value)) })
+            }
           />
         </label>
         <label>

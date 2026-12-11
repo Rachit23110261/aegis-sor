@@ -92,11 +92,28 @@ func runSimulationSession(
 		s.publishSnapshot(s.tickNum)
 	}()
 
-	fmt.Printf("[Session %d Started] P0: ₹%.2f | Cohorts: %d | Brokers: %d | Ticks: %d | Pace: %dms | Seed: %d\n",
-		s.sessionID, cfg.P0Rupees, len(s.pop.CohortOrder), len(s.pop.Brokers), cfg.TotalTicks, cfg.TickInterval, cfg.Seed)
+	makerBps, takerBps := s.effectiveFees()
+	for _, b := range s.pop.Brokers {
+		b.SetFeeSchedule(makerBps, takerBps)
+	}
+
+	fmt.Printf("[Session %d Started] P0: ₹%.2f | Fees: %.2f/%.2f bps | Cohorts: %d | Brokers: %d | Ticks: %d | Pace: %dms | Seed: %d\n",
+		s.sessionID, cfg.P0Rupees, makerBps, takerBps, len(s.pop.CohortOrder), len(s.pop.Brokers), cfg.TotalTicks, cfg.TickInterval, cfg.Seed)
 
 	s.publishSnapshot(0)
 	s.runLoop(ctx)
+}
+
+func (s *simulationSession) effectiveFees() (float64, float64) {
+	makerBps := agents.MakerFeeBps // default 0.5 bps
+	if s.cfg.MakerFeeBps != nil {
+		makerBps = *s.cfg.MakerFeeBps
+	}
+	takerBps := agents.TakerFeeBps // default 2.0 bps
+	if s.cfg.TakerFeeBps != nil {
+		takerBps = *s.cfg.TakerFeeBps
+	}
+	return makerBps, takerBps
 }
 
 func (s *simulationSession) setupNetworking() (func(), error) {
@@ -346,6 +363,8 @@ func (s *simulationSession) publishSnapshot(t uint64) {
 	nbbo := s.book.GetNBBO()
 	venuesSnap := s.book.GetDepthSnapshot(8)
 	orders, reports, fills, vol := s.gw.Stats()
+	makerBps, takerBps := s.effectiveFees()
+	cohorts, totalFeesCollected := s.aggregateCohorts()
 
 	parentOrders, childSlices, execVol, fillRatePct, slippageSavedBps := s.sor.ExecutionStats()
 	marketState := s.tracker.BuildSnapshot(
@@ -369,36 +388,40 @@ func (s *simulationSession) publishSnapshot(t uint64) {
 	)
 
 	s.hub.Publish(telemetry.TickTelemetry{
-		TimestampMs: time.Now().UnixMilli(),
-		Tick:        t,
-		TotalTicks:  s.cfg.TotalTicks,
-		ReferenceP0: float64(s.p0Paise) / 100.0,
-		MidPrice:    float64(s.lastMid) / 100.0,
-		BestBid:     float64(nbbo.BestBid.Price) / 100.0,
-		BestBidVnu:  nbbo.BestBid.VenueID,
-		BestAsk:     float64(nbbo.BestAsk.Price) / 100.0,
-		BestAskVnu:  nbbo.BestAsk.VenueID,
-		Spread:      float64(nbbo.Spread) / 100.0,
-		OrdersSent:  orders,
-		ReportsRecv: reports,
-		Fills:       fills,
-		Volume:      vol,
-		SORParents:  s.sor.ParentOrdersRouted.Load(),
-		SORChildren: s.sor.ChildOrdersSent.Load(),
-		RiskChecked: s.riskEngine.OrdersChecked.Load(),
-		RiskRejects: s.riskEngine.OrdersRejected.Load(),
-		Venues:      venuesSnap,
-		Cohorts:     s.aggregateCohorts(),
-		MarketState: marketState,
+		TimestampMs:        time.Now().UnixMilli(),
+		Tick:               t,
+		TotalTicks:         s.cfg.TotalTicks,
+		ReferenceP0:        float64(s.p0Paise) / 100.0,
+		MidPrice:           float64(s.lastMid) / 100.0,
+		BestBid:            float64(nbbo.BestBid.Price) / 100.0,
+		BestBidVnu:         nbbo.BestBid.VenueID,
+		BestAsk:            float64(nbbo.BestAsk.Price) / 100.0,
+		BestAskVnu:         nbbo.BestAsk.VenueID,
+		Spread:             float64(nbbo.Spread) / 100.0,
+		OrdersSent:         orders,
+		ReportsRecv:        reports,
+		Fills:              fills,
+		Volume:             vol,
+		SORParents:         s.sor.ParentOrdersRouted.Load(),
+		SORChildren:        s.sor.ChildOrdersSent.Load(),
+		RiskChecked:        s.riskEngine.OrdersChecked.Load(),
+		RiskRejects:        s.riskEngine.OrdersRejected.Load(),
+		Venues:             venuesSnap,
+		Cohorts:            cohorts,
+		TotalFeesCollected: totalFeesCollected,
+		MakerFeeBps:        makerBps,
+		TakerFeeBps:        takerBps,
+		MarketState:        marketState,
 	})
 }
 
-func (s *simulationSession) aggregateCohorts() []telemetry.CohortMetrics {
+func (s *simulationSession) aggregateCohorts() ([]telemetry.CohortMetrics, float64) {
 	statsByCohort := make(map[string]*telemetry.CohortMetrics, len(s.pop.CohortOrder))
 	for _, name := range s.pop.CohortOrder {
 		statsByCohort[name] = &telemetry.CohortMetrics{Name: name}
 	}
 
+	var totalFeesCollected float64
 	for _, b := range s.pop.Brokers {
 		cm, ok := statsByCohort[b.Cohort]
 		if !ok {
@@ -407,10 +430,13 @@ func (s *simulationSession) aggregateCohorts() []telemetry.CohortMetrics {
 			s.pop.CohortOrder = append(s.pop.CohortOrder, b.Cohort)
 		}
 		snap := b.Snapshot(s.lastMid, s.p0Paise)
+		feeRupees := float64(snap.TotalFeesPaise) / 100.0
 		cm.AgentCount++
 		cm.TotalPnL += float64(snap.PnLPaise) / 100.0
 		cm.NetInventory += snap.Inventory
 		cm.TotalCash += float64(snap.CashPaise) / 100.0
+		cm.TotalFees += feeRupees
+		totalFeesCollected += feeRupees
 	}
 
 	out := make([]telemetry.CohortMetrics, 0, len(s.pop.CohortOrder))
@@ -419,5 +445,5 @@ func (s *simulationSession) aggregateCohorts() []telemetry.CohortMetrics {
 			out = append(out, *cm)
 		}
 	}
-	return out
+	return out, totalFeesCollected
 }
